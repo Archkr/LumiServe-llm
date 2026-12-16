@@ -1,6 +1,57 @@
 #pragma once
-#include <cuda_fp16.h>
+#if defined(__CUDACC_RTC__)
+typedef signed char        int8_t;
+typedef unsigned char      uint8_t;
+typedef short              int16_t;
+typedef unsigned short     uint16_t;
+typedef int                int32_t;
+typedef unsigned int       uint32_t;
+typedef long long          int64_t;
+typedef unsigned long long uint64_t;
+typedef unsigned long long size_t;
+
+__device__ __forceinline__ int __dp4a(int srcA, int srcB, int c) {
+    int ret;
+    asm volatile("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(ret) : "r"(srcA), "r"(srcB), "r"(c));
+    return ret;
+}
+__device__ __forceinline__ unsigned int __dp4a(unsigned int srcA, unsigned int srcB, unsigned int c) {
+    unsigned int ret;
+    asm volatile("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(ret) : "r"(srcA), "r"(srcB), "r"(c));
+    return ret;
+}
+#else
 #include <stdint.h>
+#endif
+
+// Zero-STL portable FP16 primitives (direct PTX cvt.f32.f16 / cvt.rn.f16.f32).
+// Avoids <cuda_fp16.h> -> MSVC <utility>/<yvals_core.h> STL version-lock failures
+// so kernels compile cleanly across CUDA 12.0–13.x and VS 2019–2026!
+typedef unsigned short __half;
+struct __align__(4) __half2 {
+    __half x;
+    __half y;
+};
+
+__device__ __forceinline__ float __half2float(__half h) {
+    float r;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"(h));
+    return r;
+}
+
+__device__ __forceinline__ __half __float2half(float f) {
+    unsigned short r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return r;
+}
+
+__device__ __forceinline__ float __low2float(__half2 h2) {
+    return __half2float(h2.x);
+}
+
+__device__ __forceinline__ float __high2float(__half2 h2) {
+    return __half2float(h2.y);
+}
 
 // Exact GGML quantization block sizes & structs
 #define QK4_0 32

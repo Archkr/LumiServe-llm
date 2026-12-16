@@ -927,12 +927,23 @@ impl VramExpertCache {
         let d_aligned = ((down_bytes + 255) / 256) * 256;
         let slot_bytes = g_aligned + u_aligned + d_aligned;
         let max_experts = n_layers * n_experts;
-        let num_slots = (budget_vram_bytes / slot_bytes.max(1)).min(max_experts);
-        let pool_bytes = num_slots * slot_bytes;
-        let pool_base = if num_slots > 0 {
-            ctx.alloc(pool_bytes)?
-        } else {
-            0
+        let mut num_slots = (budget_vram_bytes / slot_bytes.max(1)).min(max_experts);
+        let mut pool_bytes = num_slots * slot_bytes;
+        // On Windows WDDM, GPU VA fragmentation or system commit pressure can reject a single
+        // large contiguous cuMemAlloc even below cuMemGetInfo's free VRAM. Step down gracefully!
+        let pool_base = loop {
+            if num_slots == 0 {
+                pool_bytes = 0;
+                break 0;
+            }
+            match ctx.alloc(pool_bytes) {
+                Ok(ptr) => break ptr,
+                Err(_) => {
+                    let step = (num_slots / 16).max(4);
+                    num_slots = num_slots.saturating_sub(step);
+                    pool_bytes = num_slots * slot_bytes;
+                }
+            }
         };
         let staging_pinned = [
             PinnedBuf::alloc(ctx, slot_bytes.max(4096))?,

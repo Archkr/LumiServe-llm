@@ -768,17 +768,26 @@ impl Qwen4Model {
         };
         let (avail_ram, total_ram) = get_system_ram_bytes();
         let ram_budget = if opts.ram_cache_mb > 0 {
-            opts.ram_cache_mb * 1024 * 1024
+            let req = opts.ram_cache_mb * 1024 * 1024;
+            let hard_cap = (avail_ram as usize)
+                .saturating_sub(1024 * 1024 * 1024)
+                .max(256 * 1024 * 1024);
+            req.min(hard_cap)
         } else {
-            let safe_headroom = 1536u64 * 1024 * 1024;
-            let safe_avail = avail_ram.saturating_sub(safe_headroom);
-            safe_avail.clamp(1024 * 1024 * 1024, 9 * 1024 * 1024 * 1024) as usize
+            // Safe zero-OOM / zero-swap budget: leave >= 1.5 GiB free on <=20 GiB laptops, >= 2.0 GiB on >=24 GiB PCs.
+            // Scales automatically on 32 GB / 64 GB / 128 GB desktops (RamExpertCache caps naturally to model experts).
+            let safe_headroom: u64 = if total_ram >= 24 * 1024 * 1024 * 1024 {
+                2048 * 1024 * 1024
+            } else {
+                1536 * 1024 * 1024
+            };
+            avail_ram.saturating_sub(safe_headroom).max(512 * 1024 * 1024) as usize
         };
         let cpu_threads = if opts.cpu_threads > 0 {
             opts.cpu_threads
         } else {
             let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(6);
-            (logical / 2).clamp(2, 8)
+            (logical / 2).clamp(2, 16)
         };
         let cpu_pool = Arc::new(CpuPool::new(cpu_threads));
         let max_seq = opts.max_ctx.min(2048); // <=2048 keeps QSA exact full-attention without indexer overhead!
@@ -1057,8 +1066,10 @@ impl Qwen4Model {
         };
 
         // Remaining safe VRAM -> Tier 0 Hot-Expert Cache for blk.0..39 (tight 2.46 MiB stride!)
+        // Re-check live free VRAM so desktop/browser WDDM VRAM jitter never triggers cuMemAlloc OOM.
         let used_vram = cuda.allocated_bytes();
-        let rem_vram = vram_budget.saturating_sub(used_vram);
+        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
+        let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,
             rem_vram,

@@ -89,7 +89,7 @@ impl CudaApi {
     pub fn load() -> Result<Self, String> {
         let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const c_char) };
         if lib.is_null() {
-            return Err("Could not load nvcuda.dll (NVIDIA CUDA driver missing)".into());
+            return Err("Could not load nvcuda.dll — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with a Windows NVIDIA driver installed is required.".into());
         }
         Ok(Self {
             cuInit: load_sym!(lib, "cuInit", _),
@@ -384,6 +384,11 @@ impl CudaContext {
         if rc != 0 {
             err_size = opt_vals[1] as usize;
             let msg = String::from_utf8_lossy(&err_buf[..err_size.min(err_buf.len())]);
+            if rc == 222 {
+                return Err(format!(
+                    "cuModuleLoadDataEx failed (rc=222, UNSUPPORTED_PTX_VERSION): your NVIDIA GPU driver is too old for the embedded CUDA PTX kernels. Please update your NVIDIA driver (GeForce 528+ / CUDA 12.0+ recommended) or build from source with `cargo build --release`. Driver log: {msg}"
+                ));
+            }
             return Err(format!("cuModuleLoadDataEx failed (rc={rc}): {msg}"));
         }
         Ok(module)

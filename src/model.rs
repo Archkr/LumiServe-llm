@@ -577,9 +577,14 @@ impl LlmModel {
             let hard_cap = avail_ram_u.saturating_sub(1024 * 1024 * 1024).max(128 * 1024 * 1024);
             req.min(hard_cap)
         } else {
-            // Safe zero-OOM / zero-swap budget: leave >= 1.5 GiB free physical RAM for Windows OS!
-            let auto = avail_ram_u.saturating_sub(1536 * 1024 * 1024);
-            auto.clamp(128 * 1024 * 1024, 8192 * 1024 * 1024)
+            // Safe zero-OOM / zero-swap budget: leave >= 1.5 GiB free on <=20 GiB laptops, >= 2.0 GiB on >=24 GiB PCs.
+            // Scales automatically on 32 GB / 64 GB / 128 GB systems (RamExpertCache caps naturally to total model experts).
+            let os_reserve: usize = if total_ram >= 24 * 1024 * 1024 * 1024 {
+                2048 * 1024 * 1024
+            } else {
+                1536 * 1024 * 1024
+            };
+            avail_ram_u.saturating_sub(os_reserve).max(128 * 1024 * 1024)
         };
 
         let n_cpu = if opts.cpu_threads > 0 {
@@ -1244,9 +1249,10 @@ impl LlmModel {
             active_expert_bytes = (gb + ub + db) as u64;
             let total_experts_in_model = moe_layers * cfg.n_experts;
 
-            // Tier 0 VRAM Hot-Expert Cache: use ALL remaining VRAM up to vram_budget (exclude already-loaded draft)!
+            // Tier 0 VRAM Hot-Expert Cache: use remaining safe VRAM (re-check live free VRAM for WDDM desktop jitter!)
             let used_vram = cuda.allocated_vram.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(vram_start);
-            let rem_vram = vram_budget.saturating_sub(used_vram);
+            let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
+            let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
             let vc = VramExpertCache::new(&cuda, rem_vram, gb, ub, db, cfg.n_layers, cfg.n_experts)?;
 
             // Tier 1 RAM LRU Expert Cache: fixed budget, zero OOM!
