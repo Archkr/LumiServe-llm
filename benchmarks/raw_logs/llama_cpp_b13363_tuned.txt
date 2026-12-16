@@ -1,0 +1,203 @@
+# Raw unedited official llama.cpp b13363 CUDA 13.5 + AVX-512 telemetry (best tuned -fit & -ncmoe)
+
+==================== task-3267.log ====================
+=== LLAMA.CPP b13363 SWEEP | BatteryStatus=2 Charge=27% FreeRAM=4.3 GiB ===
+
+--- [L1a] LFM2.5-8B-A1B-Q6_K (llama-completion -fit on -fa on, Run 1 & Run 2) ---
+
+Explain what a Mixture of Experts neural network is in 3 concise sentences. A Mixture of Experts (Mixture of Experts, 
+MoE) is a neural network architecture where a gating network selects a subset of specialized subnetworks (experts) to 
+process each input, and the outputs are combined. It is used to efficiently handle large, diverse datasets by allowing 
+each expert to focus on
+0.41.293.480 I common_perf_print:        load time =    7036.18 ms
+0.41.293.483 I common_perf_print: prompt eval time =    5454.60 ms /    17 tokens (  320.86 ms per token,     3.12 
+tokens per second)
+0.41.293.485 I common_perf_print:        eval time =   21485.69 ms /    63 runs   (  341.04 ms per token,     2.93 
+tokens per second)
+0.41.293.486 I common_perf_print:       total time =   27007.96 ms /    80 tokens
+--- [L1b] LFM2.5-8B-A1B-Q6_K (llama-bench -fitt 256 -fitc 1024 -fa 1 -t 6 -p 38 -n 64 -r 3) ---
+llama-bench.exe : ggml_cuda_init: found 1 CUDA devices (Total VRAM: 4095 MiB):
+At line:10 char:1
++ & $lb -m "F:\llm_models\LFM2.5-8B-A1B-Q6_K.gguf" -fitt 256 -fitc 1024 ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ggml_cuda_init:...RAM: 4095 MiB)::String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  Device 0: NVIDIA GeForce RTX 3050 Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 4095 MiB
+load_backend: loaded CUDA backend from <llama.cpp>\ggml-cuda.dll
+load_backend: loaded RPC backend from <llama.cpp>\ggml-rpc.dll
+load_backend: loaded CPU backend from <llama.cpp>\ggml-cpu-icelake.dll
+| model                          |       size |     params | backend    | ngl |  fa |       fitt |        fitc |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | ---------: | ----------: | --------------: | -------------------: |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  -1 |   1 |        256 |        1024 |            pp38 |         18.11 ± 7.21 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  -1 |   1 |        256 |        1024 |            tg64 |         11.24 ± 0.90 |
+
+build: 3f380df20 (13363)
+
+--- [L2a] Qwen3-30B-A3B-Q2_K (llama-completion -fit on -fa on) ---
+Explain what a Mixture of Experts neural network is in 3 concise sentences. A Mixture of Experts (MoE) neural network 
+is a model that combines multiple specialized sub-networks, called experts, to handle different parts of a task. Each 
+input is routed to a subset of experts based on a gating mechanism, which determines the most relevant experts for 
+that input. This approach allows for efficient and
+0.59.412.511 I common_perf_print:        load time =    8861.24 ms
+0.59.412.515 I common_perf_print: prompt eval time =    6895.86 ms /    17 tokens (  405.64 ms per token,     2.47 
+tokens per second)
+0.59.412.519 I common_perf_print:        eval time =   38912.20 ms /    63 runs   (  617.65 ms per token,     1.62 
+tokens per second)
+0.59.412.520 I common_perf_print:       total time =   45882.86 ms /    80 tokens
+--- [L2b] Qwen3-30B-A3B-Q2_K (llama-bench -fitt 256 -fitc 1024 -fa 1 -t 6 -p 43 -n 64 -r 2) ---
+llama-bench.exe : ggml_cuda_init: found 1 CUDA devices (Total VRAM: 4095 MiB):
+At line:15 char:1
++ & $lb -m "F:\llm_models\Qwen3-30B-A3B-Q2_K.gguf" -fitt 256 -fitc 1024 ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ggml_cuda_init:...RAM: 4095 MiB)::String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  Device 0: NVIDIA GeForce RTX 3050 Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 4095 MiB
+load_backend: loaded CUDA backend from <llama.cpp>\ggml-cuda.dll
+load_backend: loaded RPC backend from <llama.cpp>\ggml-rpc.dll
+load_backend: loaded CPU backend from <llama.cpp>\ggml-cpu-icelake.dll
+| model                          |       size |     params | backend    | ngl |  fa |       fitt |        fitc |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | ---------: | ----------: | --------------: | -------------------: |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  -1 |   1 |        256 |        1024 |            pp43 |          6.78 ± 0.94 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  -1 |   1 |        256 |        1024 |            tg64 |          2.61 ± 1.27 |
+
+build: 3f380df20 (13363)
+
+--- [L3a] Qwen3-30B-A3B-Instruct-2507-Q6_K (25.09 GB! llama-completion -fit on -fa on -n 32) ---
+Explain what a Mixture of Experts neural network is in 3 concise sentences. A Mixture of Experts (MoE) neural network 
+is a type of model that consists of multiple specialized sub-networks, called experts, each designed to handle
+1.25.211.804 I common_perf_print:        load time =   10927.59 ms
+1.25.225.618 I common_perf_print: prompt eval time =   39303.97 ms /    17 tokens ( 2312.00 ms per token,     0.43 
+tokens per second)
+1.25.225.640 I common_perf_print:        eval time =   28702.44 ms /    31 runs   (  925.89 ms per token,     1.08 
+tokens per second)
+1.25.225.642 I common_perf_print:       total time =   68132.80 ms /    48 tokens
+
+=== END LLAMA.CPP L1-L3 | FreeRAM=8.96 GiB ===
+
+
+
+
+==================== task-3288.log ====================
+=== LLAMA.CPP b13363 PEAK-TUNED SWEEP | BatteryStatus=2 Charge=38% FreeRAM=8.43 GiB ===
+
+--- [LT1] LFM2.5-8B-A1B-Q6_K (Auto -fitt 256 vs Explicit -ngl 99 -ncmoe 14/16/24) ---
+
+| model                          |       size |     params | backend    | ngl |  fa |       fitt |        fitc |       
+     test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | ---------: | ----------: | 
+--------------: | -------------------: |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  -1 |   1 |        256 |        1024 |       
+     pp38 |         20.19 ± 8.64 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  -1 |   1 |        256 |        1024 |       
+     tg64 |          9.69 ± 1.63 |
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |   
+               t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | 
+-------------------: |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         14 |   1 |            pp38 |   
+      26.41 ± 4.27 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         14 |   1 |            tg64 |   
+      10.09 ± 1.20 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         16 |   1 |            pp38 |   
+      23.60 ± 0.32 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         16 |   1 |            tg64 |   
+      10.91 ± 0.90 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         24 |   1 |            pp38 |   
+      15.96 ± 3.25 |
+| lfm2moe 8B.A1B Q6_K            |   6.47 GiB |     8.47 B | CUDA       |  99 |         24 |   1 |            tg64 |   
+       6.69 ± 1.11 |
+
+--- [LT2] Qwen3-30B-A3B-Q2_K (Auto -fitt 256 vs Explicit -ngl 99 -ncmoe 36/40/48) ---
+| model                          |       size |     params | backend    | ngl |  fa |       fitt |        fitc |       
+     test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | ---------: | ----------: | 
+--------------: | -------------------: |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  -1 |   1 |        256 |        1024 |       
+     pp43 |         12.60 ± 2.43 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  -1 |   1 |        256 |        1024 |       
+     tg64 |          6.74 ± 2.78 |
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |   
+               t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | 
+-------------------: |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         38 |   1 |            pp43 |   
+       4.40 ± 2.29 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         38 |   1 |            tg64 |   
+       6.60 ± 0.58 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         42 |   1 |            pp43 |   
+       5.51 ± 1.74 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         42 |   1 |            tg64 |   
+       7.16 ± 1.35 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         48 |   1 |            pp43 |   
+       4.86 ± 1.52 |
+| qwen3moe 30B.A3B Q2_K - Medium |  10.48 GiB |    30.53 B | CUDA       |  99 |         48 |   1 |            tg64 |   
+       3.00 ± 0.36 |
+
+--- [LT3] Qwen3-30B-A3B-Instruct-2507-Q6_K (25.09 GB! Auto -fitt 256 vs -ngl 99 -ncmoe 48, -n 32 -r 2) ---
+
+
+==================== task-3306.log ====================
+=== LLAMA.CPP LT3+LT4 | BatteryStatus=2 Charge=54% FreeRAM=8.31 GiB ===
+
+--- [LT3] Qwen3-30B-A3B-Instruct-2507-Q6_K (25.09 GB! -ngl 99 -ncmoe 48 -fa 1 -p 39 -n 32 -r 2) ---
+
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |   
+               t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | 
+-------------------: |
+| qwen3moe 30B.A3B Q6_K          |  23.36 GiB |    30.53 B | CUDA       |  99 |         48 |   1 |            pp39 |   
+       1.31 ± 0.24 |
+| qwen3moe 30B.A3B Q6_K          |  23.36 GiB |    30.53 B | CUDA       |  99 |         48 |   1 |            tg32 |   
+       1.59 ± 0.31 |
+
+--- [LT4] Qwen4-35B-A3B-UD-Q6_K (50.95 GB split! check llama.cpp b13363 support) ---
+llama-completion.exe : 0.00.003.073 I llama_completion: llama backend init
+At line:11 char:1
++ & $lc -m "D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf" -p ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (0.00.003.073 I ...ma backend init:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+0.00.207.431 I llama_completion: load the model and apply lora adapter, if any
+0.00.470.663 E gguf_init_from_file: failed to open GGUF file 'D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf' 
+(No such file or directory)
+0.00.480.927 E llama_model_load: error loading model: llama_model_loader: failed to load GGUF split from 
+D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf
+0.00.480.943 E llama_model_load_from_file_impl: failed to load model
+0.00.483.627 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to 
+load model
+0.00.592.850 E gguf_init_from_file: failed to open GGUF file 'D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf' 
+(No such file or directory)
+0.00.603.423 E llama_model_load: error loading model: llama_model_loader: failed to load GGUF split from 
+D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf
+0.00.603.433 E llama_model_load_from_file_impl: failed to load model
+0.00.603.802 E cmn  common_init_: failed to load model 'D:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf'
+0.00.603.814 E llama_completion: error: unable to create context
+
+=== END LT3+LT4 | FreeRAM=10.34 GiB ===
+
+
+
+
+==================== task-3311.log ====================
+=== LLAMA.CPP LT3b + LT4 | BatteryStatus=2 Charge=58% FreeRAM=9.71 GiB ===
+
+--- [LT3b] Qwen3-30B-Q6_K (-ngl 99 -ncmoe 44 -fa 1 -p 39 -n 32 -r 2 — packs ~2GB VRAM w/ 4 MoE layers!) ---
+
+| model                          |       size |     params | backend    | ngl |  n_cpu_moe |  fa |            test |   
+               t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ---------: | --: | --------------: | 
+-------------------: |
+| qwen3moe 30B.A3B Q6_K          |  23.36 GiB |    30.53 B | CUDA       |  99 |         44 |   1 |            pp39 |   
+       1.14 ± 0.12 |
+| qwen3moe 30B.A3B Q6_K          |  23.36 GiB |    30.53 B | CUDA       |  99 |         44 |   1 |            tg32 |   
+       1.27 ± 0.06 |
+
+--- [LT4] Qwen4-35B-A3B-UD-Q6_K (trying symlink for split 2 so llama.cpp can read both drives) ---
+Symlink skipped (needs admin/DevMode): Administrator privilege required for this operation.
+
+=== END LT3b+LT4 | FreeRAM=10.81 GiB ===
+
+

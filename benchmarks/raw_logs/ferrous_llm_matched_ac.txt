@@ -1,0 +1,200 @@
+# Raw unedited ferrous-llm v0.3.0 telemetry (RTX 3050 4 GB VRAM, 16 GB DDR4, AC power)
+
+==================== task-3345.log ====================
+=== FERROUS-LLM MATCHED-AC SWEEP | BatteryStatus=2 Charge=78% FreeRAM=10.05 GiB ===
+
+--- [FM1] LFM2.5-8B-A1B-Q6_K (6.96 GB, --ram-mb 4000, 3 runs) ---
+[load] LFM2.5-8B-A1B-Q6_K.gguf | arch=Lfm2Moe | L=24 D=2048 H=32/8 HD=64 V=128000 | MoE=32x4 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3304/4096 MiB free, budget 3084 MiB) | RAM (9.8/15.7 GiB avail, cache 4000 MiB) | CPU 6T
+[moe]  Expert size 8.61 MiB | Tier0 VRAM slots: 289 (2489 MiB, 41.1% of 704) | Tier1 RAM slots: 463 (3993 MiB, 65.8%)
+[load] Ready in 0.79s | Layers: 24 GPU, 0 RAM, 0 NVMe | VRAM allocated: 3077.6 MiB | RAM weights: 0 MiB + arenas 0 MiB + CPU KV 0 MiB | Trunk: 592.8 MB/tok
+[warm] Preloaded 289 VRAM + 412 RAM experts (6.34 GB in 5.67s = 1.12 GB/s | 100% MODEL RESIDENT — ZERO NVMe MISSES!)
+[load] Total ready (with prewarm+graphs) in 6.52s
+[bench run 1/3] TTFT: 1411 ms (26.9 T/s) | decode: 25.21 T/s (cold1-5: 23.36 | steady: 25.39) | VRAM: 73.7% | RAM: 26.3% | NVMe: 0.0%
+[bench run 2/3] TTFT: 558 ms (68.1 T/s) | decode: 46.25 T/s (cold1-5: 37.19 | steady: 47.25) | VRAM: 82.1% | RAM: 17.9% | NVMe: 0.0%
+[bench run 3/3] TTFT: 556 ms (68.3 T/s) | decode: 53.72 T/s (cold1-5: 44.98 | steady: 54.63) | VRAM: 83.4% | RAM: 16.6% | NVMe: 0.0%
+
+--- Sample Output ---
+<think>
+The user asks: "Explain what a Mixture of Experts neural network is in 3 concise sentences." Straightforward. Provide three concise sentences. No extra formatting. No bold, no markdown unless requested. So just three sentences. Ensure clarity. Provide answer.
+
+We must not add extra commentary. Provide exactly
+---------------------
+
+==================== FERROUS-LLM TELEMETRY ====================
+Prompt Eval :   38 tok in  556.10 ms  =>   68.33 T/s (TTFT: 556.10 ms)
+Decode      :   63 tok in 1172.81 ms  =>   53.72 T/s (cold 1-5:  44.98 T/s | steady 6+:  54.63 T/s)
+Peak Memory : VRAM  3077.6 MiB | Process RAM  3842.3 MiB
+Bandwidth   : 1388.5 MB/tok | Achieved VRAM 67.5 GB/s | Roofline 63.5 T/s | Util 84.6%
+MoE Cache   : Tier0 VRAM  83.4% (4622) | Tier1 RAM  16.6% (922) | Tier2 NVMe   0.0% (0) | Promos 4
+--- Bottleneck Breakdown (Decode) ---
+  GPU Trunk + Attn :  556.05 ms ( 47.4%)
+  GPU Hot Experts  :    0.00 ms (  0.0%)
+  CPU RAM Experts  :  575.52 ms ( 49.1%)
+  NVMe Direct I/O  :    0.00 ms (  0.0%)
+  PCIe / Sync      :    0.00 ms (  0.0%)
+  VRAM Promotions  :    5.47 ms (  0.5%)
+  Spec Draft       :    0.00 ms (  0.0%)
+  Data Volume      : VRAM 79.15 GB | RAM 8.33 GB | NVMe 0.00 GB | PCIe 89.94 MB
+===============================================================
+Bench Summary (3 runs): avg=41.73 T/s | peak=53.72 T/s
+
+--- [FM2] Qwen3-30B-A3B-Q2_K (11.26 GB, --ram-mb 0 Auto, 2 runs) ---
+[load] Qwen3-30B-A3B-Q2_K.gguf | arch=Qwen3Moe | L=48 D=2048 H=32/4 HD=128 V=151936 | MoE=128x8 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3304/4096 MiB free, budget 3084 MiB) | RAM (9.9/15.7 GiB avail, cache 8192 MiB) | CPU 6T
+[moe]  Expert size 1.63 MiB | Tier0 VRAM slots: 1442 (2349 MiB, 23.5% of 6144) | Tier1 RAM slots: 4993 (8192 MiB, 81.3%)
+[load] Ready in 0.99s | Layers: 48 GPU, 0 RAM, 0 NVMe | VRAM allocated: 3082.8 MiB | RAM weights: 0 MiB + arenas 0 MiB + CPU KV 0 MiB | Trunk: 655.5 MB/tok
+[warm] Preloaded 1442 VRAM + 4700 RAM experts (10.57 GB in 13.25s = 0.80 GB/s | 100% MODEL RESIDENT — ZERO NVMe MISSES!)
+[load] Total ready (with prewarm+graphs) in 14.26s
+[bench run 1/2] TTFT: 1970 ms (21.8 T/s) | decode: 21.90 T/s (cold1-5: 11.12 | steady: 23.90) | VRAM: 72.0% | RAM: 28.0% | NVMe: 0.0%
+[bench run 2/2] TTFT: 1202 ms (35.8 T/s) | decode: 42.10 T/s (cold1-5: 34.80 | steady: 42.88) | VRAM: 84.5% | RAM: 15.5% | NVMe: 0.0%
+
+--- Sample Output ---
+A Mixture of Experts (MoE) neural network is a model that consists of multiple specialized sub-networks, called experts. Each expert is responsible for a specific part of the input space, and a gating network decides which experts to activate for a given input. This structure allows for efficient and scalable learning by focusing computational
+---------------------
+
+==================== FERROUS-LLM TELEMETRY ====================
+Prompt Eval :   43 tok in 1202.37 ms  =>   35.76 T/s (TTFT: 1202.37 ms)
+Decode      :   63 tok in 1496.29 ms  =>   42.10 T/s (cold 1-5:  34.80 T/s | steady 6+:  42.88 T/s)
+Peak Memory : VRAM  3082.8 MiB | Process RAM  7970.2 MiB
+Bandwidth   : 1318.8 MB/tok | Achieved VRAM 51.2 GB/s | Roofline 74.2 T/s | Util 56.7%
+MoE Cache   : Tier0 VRAM  84.5% (20432) | Tier1 RAM  15.5% (3760) | Tier2 NVMe   0.0% (0) | Promos 187
+--- Bottleneck Breakdown (Decode) ---
+  GPU Trunk + Attn :  830.66 ms ( 55.5%)
+  GPU Hot Experts  :    0.00 ms (  0.0%)
+  CPU RAM Experts  :  511.66 ms ( 34.2%)
+  NVMe Direct I/O  :    0.00 ms (  0.0%)
+  PCIe / Sync      :    0.00 ms (  0.0%)
+  VRAM Promotions  :   47.23 ms (  3.2%)
+  Spec Draft       :    0.00 ms (  0.0%)
+  Data Volume      : VRAM 76.66 GB | RAM 6.42 GB | NVMe 0.00 GB | PCIe 681.98 MB
+===============================================================
+Bench Summary (2 runs): avg=32.00 T/s | peak=42.10 T/s
+
+--- [FM3] Qwen3-30B-A3B-Instruct-2507-Q6_K (25.09 GB, --ram-mb 0 Auto, 2 runs) ---
+[load] Qwen3-30B-A3B-Instruct-2507-Q6_K.gguf | arch=Qwen3Moe | L=48 D=2048 H=32/4 HD=128 V=151936 | MoE=128x8 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3304/4096 MiB free, budget 3084 MiB) | RAM (10.3/15.7 GiB avail, cache 8192 MiB) | CPU 6T
+ERROR: RamExpertCache VirtualAlloc failed for 8191.3 MiB
+
+--- [FM4] Qwen4-35B-A3B-UD-Q6_K (50.95 GB, Prose MTP K=2, --ram-mb 0 Auto) ---
+[load] Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf | arch=Qwen4Moe (qwen4exp) | L=40 (+1 MTP) D=2048 HC=4 H=16/2 HD=256 RoPE=64 V=248320 | MoE=256x8 effn=512 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3303/4095 MiB free, budget 3083 MiB) | RAM (10.2/15.7 GiB avail, cache 8916 MiB) | CPU 6T
+[ple]  SSD-Direct Engram Split 2: F:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf (0 MiB VRAM, 0 MiB RAM!)
+[mtp]  Loaded built-in blk.40 MTP head (~54 MiB VRAM + 100 RAM expert slots = 319.9 MiB)
+ERROR: RamExpertCache VirtualAlloc failed for 8595.0 MiB
+
+--- [FM5] Qwen4-35B-A3B-UD-Q6_K (50.95 GB, Python Code MTP K=3, --ram-mb 0 Auto) ---
+[load] Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf | arch=Qwen4Moe (qwen4exp) | L=40 (+1 MTP) D=2048 HC=4 H=16/2 HD=256 RoPE=64 V=248320 | MoE=256x8 effn=512 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3303/4095 MiB free, budget 3083 MiB) | RAM (10.2/15.7 GiB avail, cache 8885 MiB) | CPU 6T
+[ple]  SSD-Direct Engram Split 2: F:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf (0 MiB VRAM, 0 MiB RAM!)
+[mtp]  Loaded built-in blk.40 MTP head (~54 MiB VRAM + 100 RAM expert slots = 319.9 MiB)
+[moe]  Trunk Expert max 2.46 MiB | Tier0 VRAM slots: 203 (500 MiB, 2.0% of 10240) | Tier1 RAM slots: 3464 (8565 MiB, 33.8%) | ShadowPF=true
+[load] Ready in 6.01s | VRAM allocated: 3083.5 MiB | Trunk: 2533.8 MB/tok
+[bench run 1/2] TTFT: 15574 ms (2.8 T/s) | decode: 7.38 T/s (cold1-5: 6.01 | steady: 7.54) | VRAM: 16.3% | RAM: 66.9% | NVMe: 16.8%
+[bench run 2/2] TTFT: 3705 ms (11.6 T/s) | decode: 9.86 T/s (cold1-5: 13.38 | steady: 9.61) | VRAM: 19.2% | RAM: 70.1% | NVMe: 10.7%
+
+--- Sample Output ---
+# Prime Number Checker in Python
+
+```python
+def is_prime(n: int) -> bool:
+    """
+    Check whether a given number is a prime number.
+
+    A prime number is a natural number greater than 1 that has no
+    positive divisors other than 1 and itself.
+
+    Args:
+        n (int): The number to check for primality
+---------------------
+
+==================== FERROUS-LLM TELEMETRY ====================
+Prompt Eval :   43 tok in 3705.37 ms  =>   11.60 T/s (TTFT: 3705.37 ms)
+Decode      :   79 tok in 8016.09 ms  =>    9.86 T/s (cold 1-5:  13.38 T/s | steady 6+:   9.61 T/s)
+Peak Memory : VRAM  3083.5 MiB | Process RAM  8917.5 MiB
+Bandwidth   : 1477.7 MB/tok | Achieved VRAM 9.1 GB/s | Roofline 13.9 T/s | Util 70.7%
+MoE Cache   : Tier0 VRAM  19.2% (3683) | Tier1 RAM  70.1% (13467) | Tier2 NVMe  10.7% (2049) | Promos 15
+Speculative : 24 steps | drafted 70 | accepted 55 (78.6%) | 3.29 tok/verify-step
+--- Bottleneck Breakdown (Decode) ---
+  GPU Trunk + Attn : 1512.39 ms ( 18.9%)
+  GPU Hot Experts  :    0.00 ms (  0.0%)
+  CPU RAM Experts  : 3328.06 ms ( 41.5%)
+  NVMe Direct I/O  : 1811.26 ms ( 22.6%)
+  PCIe / Sync      :    0.00 ms (  0.0%)
+  VRAM Promotions  :    7.08 ms (  0.1%)
+  Spec Draft       :  902.60 ms ( 11.3%)
+  Data Volume      : VRAM 72.99 GB | RAM 38.20 GB | NVMe 5.55 GB | PCIe 144.12 MB
+===============================================================
+Bench Summary (2 runs): avg=8.62 T/s | peak=9.86 T/s
+
+=== END MATCHED FERROUS-LLM | FreeRAM=10.38 GiB ===
+
+
+==================== task-3350.log ====================
+=== FERROUS-LLM FM3+FM4 | BatteryStatus=2 Charge=80% FreeRAM=10.05 GiB ===
+
+--- [FM3] Qwen3-30B-A3B-Instruct-2507-Q6_K (25.09 GB, --ram-mb 7000, 2 runs) ---
+[load] Qwen3-30B-A3B-Instruct-2507-Q6_K.gguf | arch=Qwen3Moe | L=48 D=2048 H=32/4 HD=128 V=151936 | MoE=128x8 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3304/4096 MiB free, budget 3084 MiB) | RAM (9.9/15.7 GiB avail, cache 7000 MiB) | CPU 6T
+[moe]  Expert size 3.69 MiB | Tier0 VRAM slots: 534 (1971 MiB, 8.7% of 6144) | Tier1 RAM slots: 1890 (6999 MiB, 30.8%)
+[load] Ready in 1.21s | Layers: 48 GPU, 0 RAM, 0 NVMe | VRAM allocated: 3080.1 MiB | RAM weights: 0 MiB + arenas 0 MiB + CPU KV 0 MiB | Trunk: 1048.8 MB/tok
+[load] Total ready (with prewarm+graphs) in 1.25s
+[bench run 1/2] TTFT: 15048 ms (2.6 T/s) | decode: 5.09 T/s (cold1-5: 3.44 | steady: 5.61) | VRAM: 44.2% | RAM: 46.1% | NVMe: 9.7%
+[bench run 2/2] TTFT: 6397 ms (6.1 T/s) | decode: 8.58 T/s (cold1-5: 8.13 | steady: 8.67) | VRAM: 55.7% | RAM: 39.2% | NVMe: 5.1%
+
+--- Sample Output ---
+A Mixture of Experts (MoE) neural network is a model architecture that consists of multiple specialized sub-networks, called "experts," each trained to
+---------------------
+
+==================== FERROUS-LLM TELEMETRY ====================
+Prompt Eval :   39 tok in 6396.67 ms  =>    6.10 T/s (TTFT: 6396.67 ms)
+Decode      :   31 tok in 3613.26 ms  =>    8.58 T/s (cold 1-5:   8.13 T/s | steady 6+:   8.67 T/s)
+Peak Memory : VRAM  3080.1 MiB | Process RAM  7206.5 MiB
+Bandwidth   : 2618.7 MB/tok | Achieved VRAM 16.2 GB/s | Roofline 10.8 T/s | Util 79.5%
+MoE Cache   : Tier0 VRAM  55.7% (6634) | Tier1 RAM  39.2% (4661) | Tier2 NVMe   5.1% (609) | Promos 93
+--- Bottleneck Breakdown (Decode) ---
+  GPU Trunk + Attn :  681.61 ms ( 18.9%)
+  GPU Hot Experts  :    0.00 ms (  0.0%)
+  CPU RAM Experts  : 1540.26 ms ( 42.6%)
+  NVMe Direct I/O  : 1190.52 ms ( 32.9%)
+  PCIe / Sync      :    0.00 ms (  0.0%)
+  VRAM Promotions  :   73.27 ms (  2.0%)
+  Spec Draft       :    0.00 ms (  0.0%)
+  Data Volume      : VRAM 58.36 GB | RAM 20.40 GB | NVMe 2.42 GB | PCIe 745.00 MB
+===============================================================
+Bench Summary (2 runs): avg=6.83 T/s | peak=8.58 T/s
+
+--- [FM4] Qwen4-35B-A3B-UD-Q6_K (50.95 GB, Prose MTP K=2, --ram-mb 7200, 2 runs) ---
+[load] Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf | arch=Qwen4Moe (qwen4exp) | L=40 (+1 MTP) D=2048 HC=4 H=16/2 HD=256 RoPE=64 V=248320 | MoE=256x8 effn=512 | ctx=1024
+[mem]  GPU NVIDIA GeForce RTX 3050 Laptop GPU (3303/4095 MiB free, budget 3083 MiB) | RAM (9.7/15.7 GiB avail, cache 7200 MiB) | CPU 6T
+[ple]  SSD-Direct Engram Split 2: F:\llm_models\Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf (0 MiB VRAM, 0 MiB RAM!)
+[mtp]  Loaded built-in blk.40 MTP head (~54 MiB VRAM + 100 RAM expert slots = 319.9 MiB)
+[moe]  Trunk Expert max 2.46 MiB | Tier0 VRAM slots: 203 (500 MiB, 2.0% of 10240) | Tier1 RAM slots: 2782 (6879 MiB, 27.2%) | ShadowPF=true
+[load] Ready in 2.86s | VRAM allocated: 3083.5 MiB | Trunk: 2533.8 MB/tok
+[bench run 1/2] TTFT: 9140 ms (4.4 T/s) | decode: 6.94 T/s (cold1-5: 6.58 | steady: 6.97) | VRAM: 21.5% | RAM: 63.6% | NVMe: 14.9%
+[bench run 2/2] TTFT: 4944 ms (8.1 T/s) | decode: 10.62 T/s (cold1-5: 11.03 | steady: 10.58) | VRAM: 25.3% | RAM: 66.0% | NVMe: 8.8%
+
+--- Sample Output ---
+A Mixture of Experts (MoE) neural network is an architecture that combines multiple specialized sub-networks, called "experts," each of which learns to handle different subsets of the input data. A gating network dynamically routes each input to only the most relevant expert(s), rather than activating the entire model for every prediction
+---------------------
+
+==================== FERROUS-LLM TELEMETRY ====================
+Prompt Eval :   40 tok in 4944.39 ms  =>    8.09 T/s (TTFT: 4944.39 ms)
+Decode      :   63 tok in 5931.58 ms  =>   10.62 T/s (cold 1-5:  11.03 T/s | steady 6+:  10.58 T/s)
+Peak Memory : VRAM  3083.5 MiB | Process RAM  7372.2 MiB
+Bandwidth   : 1903.8 MB/tok | Achieved VRAM 14.3 GB/s | Roofline 14.1 T/s | Util 75.3%
+MoE Cache   : Tier0 VRAM  25.3% (4256) | Tier1 RAM  66.0% (11104) | Tier2 NVMe   8.8% (1473) | Promos 12
+Speculative : 27 steps | drafted 51 | accepted 35 (68.6%) | 2.30 tok/verify-step
+--- Bottleneck Breakdown (Decode) ---
+  GPU Trunk + Attn : 1182.14 ms ( 19.9%)
+  GPU Hot Experts  :    0.00 ms (  0.0%)
+  CPU RAM Experts  : 2527.82 ms ( 42.6%)
+  NVMe Direct I/O  : 1269.60 ms ( 21.4%)
+  PCIe / Sync      :    0.00 ms (  0.0%)
+  VRAM Promotions  :    4.94 ms (  0.1%)
+  Spec Draft       :  653.33 ms ( 11.0%)
+  Data Volume      : VRAM 85.07 GB | RAM 30.93 GB | NVMe 3.94 GB | PCIe 116.75 MB
+===============================================================
+Bench Summary (2 runs): avg=8.78 T/s | peak=10.62 T/s
+
+=== END FM3+FM4 | FreeRAM=9.88 GiB ===

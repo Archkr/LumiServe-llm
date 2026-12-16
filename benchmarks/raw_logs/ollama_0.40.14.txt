@@ -1,0 +1,42 @@
+# Raw unedited Ollama v0.40.14 (llamacpp CUDA + FlashAttn) telemetry
+
+==================== task-3340.log ====================
+=== OLLAMA 0.40.14 TRUE 0-BYTE BENCHMARK | BatteryStatus=2 Charge=75% FreeRAM=8.82 GiB ===
+  Registered bench-lfm8b (0 bytes copied!)
+  Registered bench-qwen3q2 (0 bytes copied!)
+  Registered bench-qwen3q6 (0 bytes copied!)
+F: FreeGB after registering all 3 models: 6.67 GB
+NAME                    ID              SIZE      MODIFIED           
+bench-qwen3q6:latest    672291c50e14    25 GB     6 seconds ago         
+bench-qwen3q2:latest    07c27c43ac84    11 GB     58 seconds ago        
+bench-lfm8b:latest      cdb6b5570adb    7.0 GB    About a minute ago    
+
+--- [OLLAMA 0.40.14] bench-lfm8b ---
+  [Run 1/3] load=36049ms | pp=25 tok (2.4 T/s, 10399ms) | eval=64 tok => 18.07 T/s (3542ms)
+  [Run 2/3] load=5ms | pp=25 tok (183.65 T/s, 136ms) | eval=64 tok => 15.1 T/s (4238ms)
+  [Run 3/3] load=4ms | pp=25 tok (163.57 T/s, 153ms) | eval=64 tok => 14.43 T/s (4434ms)
+  Sample: <think> The user asks: "Explain what a Mixture of Experts neural network is in 3 concise sentences." So we need to produce exactly three sentences, concise, exp...
+NAME                  ID              SIZE      PROCESSOR          CONTEXT    RUNNER      UNTIL              
+bench-lfm8b:latest    cdb6b5570adb    7.4 GB    69%/31% CPU/GPU    1024       llamacpp    4 minutes from now    
+
+--- [OLLAMA 0.40.14] bench-qwen3q2 ---
+  [Run 1/2] load=36560ms | pp=25 tok (0.69 T/s, 36397ms) | eval=64 tok => 4.86 T/s (13167ms)
+  [Run 2/2] load=5ms | pp=25 tok (352.84 T/s, 71ms) | eval=64 tok => 15.03 T/s (4257ms)
+  Sample: <think> Okay, the user is asking for an explanation of a Mixture of Experts neural network in three concise sentences. Let me start by recalling what I know abo...
+NAME                    ID              SIZE     PROCESSOR          CONTEXT    RUNNER      UNTIL              
+bench-qwen3q2:latest    07c27c43ac84    11 GB    79%/21% CPU/GPU    1024       llamacpp    4 minutes from now    
+
+--- [OLLAMA 0.40.14] bench-qwen3q6 ---
+  [Run 1] ERROR: {"error":"llama-server process has terminated: exit status 1: ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 4293918720\nggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA_Host buffer of size 4293918720\nerror loading model: unable to allocate CUDA_Host buffer"}
+NAME    ID    SIZE    PROCESSOR    CONTEXT    RUNNER    UNTIL 
+
+Cleaned up F:\ollama_bench_tmp. F: FreeGB=6.67 GB
+
+Name                                         GB
+----                                         --
+LFM2.5-8B-A1B-Q6_K.gguf                    6.48
+Qwen3-30B-A3B-Instruct-2507-Q6_K.gguf     23.37
+Qwen3-30B-A3B-Q2_K.gguf                   10.49
+Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf 20.27
+
+

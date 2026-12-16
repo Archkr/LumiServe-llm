@@ -1,0 +1,22 @@
+[package]
+name = "ferrous-llm"
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/rohitrppatil9188/ferrous-llm"
+description = "From-scratch pure Rust (0 crates) + custom CUDA PTX + AVX-512/AVX2 LLM & sparse MoE inference engine for low-VRAM GPUs"
+
+[dependencies]
+# Zero ML framework dependencies, zero external crates!
+# Pure Rust std + direct Win32 FFI (kernel32.dll) + direct CUDA Driver API FFI (nvcuda.dll)
+# + custom CUDA PTX (sm_75+ forward-compatible to RTX 20xx/30xx/40xx/50xx) compiled at build time via nvcc.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 2

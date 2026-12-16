@@ -1,0 +1,22 @@
+# Build artifacts & local toolchains
+/target/
+/.toolchain/
+/.bench_tools/
+/release_dist/
+
+# Model weights & partial downloads
+*.gguf
+*.bin
+*.safetensors
+*.part
+*.done_chunks.json
+/models/
+
+# Logs, environment secrets & OS junk
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
