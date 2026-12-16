@@ -4,7 +4,7 @@
 
 Most AI tools like Ollama or `llama.cpp` slow down to a crawl—or crash with Out-of-Memory errors—when you try to run big 25 GB–51 GB models on a 4 GB laptop GPU. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA code to solve that exact problem.
 
-- **Tiny & Zero Setup:** Compiles to a single **`2.53 MB` `.exe`** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
+- **Tiny & Zero Setup:** Compiles to a single **`2.48 MB` `.exe`** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
 - **3× to 6× Faster on 4 GB VRAM Laptops:** Runs 8B–30B MoE models at **42–57 tokens/sec** on an RTX 3050 (4 GB VRAM) + 16 GB RAM laptop.
 - **Runs 25 GB – 51 GB Models Safely:** Streams models bigger than your entire RAM directly from your SSD without freezing Windows (always leaves `>= 1.5 GB` RAM free for your OS).
 
@@ -18,11 +18,13 @@ Tested on the exact same laptop, same session, and exact same `.gguf` model file
 
 | Model | File Size | `llama.cpp b13363` | `Ollama v0.40.14` | **FerrousLLM (Ours)** | Speedup |
 | :--- | ---: | :--- | :--- | :--- | :--- |
-| **LFM2.5-8B-A1B** (`Q6_K`) | `6.96 GB` | `11.2 T/s` | `15.1 T/s` *(36s load)* | **`53.7 T/s`** *(peak `57.7 T/s`, 6.5s load)* | **`4.8×`** vs llama.cpp / **`3.6×`** vs Ollama |
-| **Qwen3-30B-A3B** (`Q2_K`) | `11.26 GB` | `7.2 T/s` | `15.0 T/s` *(36s cold TTFT)* | **`42.1 T/s`** *(peak `46.4 T/s`, 2s cold TTFT)* | **`5.9×`** vs llama.cpp / **`2.8×`** vs Ollama |
+| **LFM2.5-8B-A1B** (`Q6_K`) | `6.96 GB` | `11.2 T/s` | `15.1 T/s` *(36s load)* | **`53.7 T/s`** warm / `25.2` cold *(peak `57.7`, 6.5s load)* | **`4.8×`** vs llama.cpp / **`3.6×`** vs Ollama |
+| **Qwen3-30B-A3B** (`Q2_K`) | `11.26 GB` | `7.2 T/s` | `15.0 T/s` *(36s cold TTFT)* | **`42.1 T/s`** warm / `21.9` cold *(peak `46.4`, 2s TTFT)* | **`5.9×`** vs llama.cpp / **`2.8×`** vs Ollama |
 | **Qwen3-30B-A3B** (`Q6_K`) | **`25.09 GB`** | `1.59 T/s` | **Crashed (OOM)** | **`8.58 T/s`** warm / `5.09` cold *(4–6 T/s w/ apps open)* | **`5.4×`** vs llama.cpp *(runs where Ollama crashes)* |
-| **Qwen4-35B-A3B** (`UD-Q6_K` + Engram) | **`50.95 GB`** | Could not load split | **Crashed (OOM)** | **`10.6 T/s`** prose / **`9.9–11.1 T/s`** code | **Runs full 51 GB 6-bit model on 4 GB VRAM** |
+| **Qwen4-35B-A3B** (`UD-Q6_K` + Engram) | **`50.95 GB`** | Could not load split | **Crashed (OOM)** | **`10.6 T/s`** prose / **`9.9–11.1 T/s`** code *(~7 cold)* | **Runs full 51 GB 6-bit model on 4 GB VRAM** |
 
+> **Why Turn 1 starts slower than Turn 2–3:** Your very first prompt starts with a cold VRAM expert cache (`~25–28 T/s` on 8B, `~20–22 T/s` on 30B-Q2_K) while FerrousLLM learns and promotes your hottest experts from RAM into VRAM. By **Turn 2–3**, VRAM hit rate reaches `80%+` and speed jumps to **`42–53+ T/s`**. *(Tip: stay plugged into AC power on laptops, and pass `--temp 0 --repeat-penalty 1.0` in `chat` mode for maximum GPU-argmax speed — `chat` defaults to `--temp 0.7` creative CPU sampling.)*
+>
 > Want full proof & raw unedited logs? See **[HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md)**, **[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)**, **[`benchmarks/raw_logs/`](benchmarks/raw_logs/)**, and **[`benchmarks/reproduce.ps1`](benchmarks/reproduce.ps1)**.
 
 ---
@@ -41,7 +43,7 @@ Tested on the exact same laptop, same session, and exact same `.gguf` model file
 
 ### Option A — Fastest Way (No Compiling, Ready in 60 Seconds)
 
-**Step 1 — Download the prebuilt engine (`2.53 MB`):**  
+**Step 1 — Download the prebuilt engine (`2.48 MB`):**  
 Go to [**Releases → v0.3.0**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.0) and download **`ferrous-llm-v0.3.0-win-x64.exe`**. Put it in any folder (for example, `C:\ferrous-llm\`).
 
 **Step 2 — Download a GGUF model (pick one to start):**  
