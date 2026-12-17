@@ -911,3 +911,227 @@ extern "C" __global__ void nemochonk_mtp_eh_concat_q8_1(
         }
     }
 }
+
+// ============================================================================
+// 14. Shared-Memory Tiled Single-Expert MXFP4 GEMM Up + Clamped ReLU^2 (64x32x32!)
+//     Coalesced X loads (32 consecutive floats/warp) + 1x MXFP4 dequant reused across
+//     32 tokens + 4x4 register outer-product FMA -> ~100x less VRAM traffic!
+//     Grid: ((N + 63) / 64, (M + 31) / 32), Block: (128)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(128, 4) nemochonk_expert_gemm_up_act_mxfp4(
+    const block_mxfp4* __restrict__ W_up,
+    const float* __restrict__ X_in,
+    const int* __restrict__ tok_idx,
+    float* __restrict__ Y_mid,
+    int N,
+    int K,
+    int M,
+    float limit
+) {
+    int tid = threadIdx.x;
+    int tx = tid & 7;      // 0..7  -> 4 tokens each (32 tokens/CTA)
+    int ty = tid >> 3;     // 0..15 -> 4 rows each   (64 rows/CTA)
+    int n0 = blockIdx.x << 6;
+    int m0 = blockIdx.y << 5;
+    if (n0 >= N || m0 >= M) return;
+
+    __shared__ float s_W[32][65];
+    __shared__ float s_X[32][33];
+    __shared__ int s_ti[32];
+
+    if (tid < 32) {
+        s_ti[tid] = (m0 + tid < M) ? tok_idx[m0 + tid] : 0;
+    }
+    __syncthreads();
+
+    int nb = K >> 5;
+    int w_r = tid >> 1;    // 0..63
+    int w_h = tid & 1;     // 0 or 1 (8 bytes each)
+    int x_k = tid & 31;    // 0..31 (coalesced across warp!)
+    int x_c0 = tid >> 5;   // 0..3
+
+    float acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
+
+    int r_base = ty << 2;
+    int c_base = tx << 2;
+
+    for (int blk = 0; blk < nb; ++blk) {
+        // 1. Load & dequantize 64 MXFP4 blocks -> s_W[32][64] (2 threads per block)
+        if (n0 + w_r < N) {
+            const block_mxfp4* wb = W_up + (size_t)(n0 + w_r) * nb + blk;
+            float d = e8m0_to_fp32_half(wb->e);
+            int j0 = w_h << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint8_t byte = wb->qs[j0 + j];
+                s_W[j0 + j][w_r]      = d * (float)KVALUES_MXFP4[byte & 0x0F];
+                s_W[j0 + j + 16][w_r] = d * (float)KVALUES_MXFP4[byte >> 4];
+            }
+        } else {
+            int j0 = w_h << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s_W[j0 + j][w_r] = 0.0f;
+                s_W[j0 + j + 16][w_r] = 0.0f;
+            }
+        }
+
+        // 2. Coalesced load of 32 tokens x 32 floats -> s_X[32][32]
+        int base_k = blk << 5;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int c = x_c0 + (u << 2);
+            if (m0 + c < M) {
+                s_X[x_k][c] = __ldg(X_in + (size_t)s_ti[c] * K + base_k + x_k);
+            } else {
+                s_X[x_k][c] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 3. 4x4 register-tiled outer-product FMA (zero bank conflicts!)
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float w0 = s_W[k][r_base + 0];
+            float w1 = s_W[k][r_base + 1];
+            float w2 = s_W[k][r_base + 2];
+            float w3 = s_W[k][r_base + 3];
+            float x0 = s_X[k][c_base + 0];
+            float x1 = s_X[k][c_base + 1];
+            float x2 = s_X[k][c_base + 2];
+            float x3 = s_X[k][c_base + 3];
+            acc[0][0] = fmaf(w0, x0, acc[0][0]); acc[0][1] = fmaf(w0, x1, acc[0][1]); acc[0][2] = fmaf(w0, x2, acc[0][2]); acc[0][3] = fmaf(w0, x3, acc[0][3]);
+            acc[1][0] = fmaf(w1, x0, acc[1][0]); acc[1][1] = fmaf(w1, x1, acc[1][1]); acc[1][2] = fmaf(w1, x2, acc[1][2]); acc[1][3] = fmaf(w1, x3, acc[1][3]);
+            acc[2][0] = fmaf(w2, x0, acc[2][0]); acc[2][1] = fmaf(w2, x1, acc[2][1]); acc[2][2] = fmaf(w2, x2, acc[2][2]); acc[2][3] = fmaf(w2, x3, acc[2][3]);
+            acc[3][0] = fmaf(w3, x0, acc[3][0]); acc[3][1] = fmaf(w3, x1, acc[3][1]); acc[3][2] = fmaf(w3, x2, acc[3][2]); acc[3][3] = fmaf(w3, x3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int dc = 0; dc < 4; ++dc) {
+        int m = m0 + c_base + dc;
+        if (m < M) {
+            #pragma unroll
+            for (int dr = 0; dr < 4; ++dr) {
+                int r = n0 + r_base + dr;
+                if (r < N) {
+                    Y_mid[(size_t)m * N + r] = nc_clamped_relu2(acc[dr][dc], limit);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 15. Shared-Memory Tiled Single-Expert MXFP4 GEMM Down + Scatter-Add (64x32x32!)
+//     Race-free because top-K assigns each token to a given expert at most once.
+//     Grid: ((N + 63) / 64, (M + 31) / 32), Block: (128)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(128, 4) nemochonk_expert_gemm_down_scatter_mxfp4(
+    const block_mxfp4* __restrict__ W_down,
+    const float* __restrict__ X_mid,
+    const int* __restrict__ tok_idx,
+    const float* __restrict__ weights,
+    float* __restrict__ Y_acc,
+    int N,
+    int K,
+    int M
+) {
+    int tid = threadIdx.x;
+    int tx = tid & 7;      // 0..7  -> 4 tokens each
+    int ty = tid >> 3;     // 0..15 -> 4 rows each
+    int n0 = blockIdx.x << 6;
+    int m0 = blockIdx.y << 5;
+    if (n0 >= N || m0 >= M) return;
+
+    __shared__ float s_W[32][65];
+    __shared__ float s_X[32][33];
+
+    int nb = K >> 5;
+    int w_r = tid >> 1;
+    int w_h = tid & 1;
+    int x_k = tid & 31;
+    int x_c0 = tid >> 5;
+
+    float acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
+
+    int r_base = ty << 2;
+    int c_base = tx << 2;
+
+    for (int blk = 0; blk < nb; ++blk) {
+        if (n0 + w_r < N) {
+            const block_mxfp4* wb = W_down + (size_t)(n0 + w_r) * nb + blk;
+            float d = e8m0_to_fp32_half(wb->e);
+            int j0 = w_h << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                uint8_t byte = wb->qs[j0 + j];
+                s_W[j0 + j][w_r]      = d * (float)KVALUES_MXFP4[byte & 0x0F];
+                s_W[j0 + j + 16][w_r] = d * (float)KVALUES_MXFP4[byte >> 4];
+            }
+        } else {
+            int j0 = w_h << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s_W[j0 + j][w_r] = 0.0f;
+                s_W[j0 + j + 16][w_r] = 0.0f;
+            }
+        }
+
+        int base_k = blk << 5;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int c = x_c0 + (u << 2);
+            if (m0 + c < M) {
+                s_X[x_k][c] = __ldg(X_mid + (size_t)(m0 + c) * K + base_k + x_k);
+            } else {
+                s_X[x_k][c] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float w0 = s_W[k][r_base + 0];
+            float w1 = s_W[k][r_base + 1];
+            float w2 = s_W[k][r_base + 2];
+            float w3 = s_W[k][r_base + 3];
+            float x0 = s_X[k][c_base + 0];
+            float x1 = s_X[k][c_base + 1];
+            float x2 = s_X[k][c_base + 2];
+            float x3 = s_X[k][c_base + 3];
+            acc[0][0] = fmaf(w0, x0, acc[0][0]); acc[0][1] = fmaf(w0, x1, acc[0][1]); acc[0][2] = fmaf(w0, x2, acc[0][2]); acc[0][3] = fmaf(w0, x3, acc[0][3]);
+            acc[1][0] = fmaf(w1, x0, acc[1][0]); acc[1][1] = fmaf(w1, x1, acc[1][1]); acc[1][2] = fmaf(w1, x2, acc[1][2]); acc[1][3] = fmaf(w1, x3, acc[1][3]);
+            acc[2][0] = fmaf(w2, x0, acc[2][0]); acc[2][1] = fmaf(w2, x1, acc[2][1]); acc[2][2] = fmaf(w2, x2, acc[2][2]); acc[2][3] = fmaf(w2, x3, acc[2][3]);
+            acc[3][0] = fmaf(w3, x0, acc[3][0]); acc[3][1] = fmaf(w3, x1, acc[3][1]); acc[3][2] = fmaf(w3, x2, acc[3][2]); acc[3][3] = fmaf(w3, x3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int dc = 0; dc < 4; ++dc) {
+        int m = m0 + c_base + dc;
+        if (m < M) {
+            int dst_tok = tok_idx[m];
+            float w = weights[m];
+            #pragma unroll
+            for (int dr = 0; dr < 4; ++dr) {
+                int r = n0 + r_base + dr;
+                if (r < N) {
+                    Y_acc[(size_t)dst_tok * N + r] += w * acc[dr][dc];
+                }
+            }
+        }
+    }
+}

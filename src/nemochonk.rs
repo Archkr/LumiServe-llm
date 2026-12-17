@@ -603,6 +603,73 @@ impl NemoScratch {
     }
 }
 
+struct LongPrefillScratch {
+    max_win: usize,          // Max tokens per layer-by-layer macro-window (up to 12,288!)
+    max_m_chunk: usize,      // Max routed tokens per expert launch (512)
+    latent_in: GpuBuf,       // [max_win, latent=768] F32 (36 MiB @ 12288)
+    latent_acc: GpuBuf,      // [max_win, latent=768] F32 (36 MiB @ 12288)
+    moe_mid: GpuBuf,         // [512, exp_ffn=4096] F32 (8 MiB)
+    tok_idx: [GpuBuf; 2],    // [512] I32 x2
+    weights: [GpuBuf; 2],    // [512] F32 x2
+    exp_up: [GpuBuf; 2],     // [max_u_bytes] x2 (3.2 MiB)
+    exp_down: [GpuBuf; 2],   // [max_d_bytes] x2 (3.2 MiB)
+    h_tok_idx: [PinnedBuf; 2],
+    h_weights: [PinnedBuf; 2],
+    h_exp_up: [PinnedBuf; 2],
+    h_exp_down: [PinnedBuf; 2],
+    h_streams_stage: PinnedBuf, // [max_batch, HC=3, D=3072] F32 pinned bounce buffer
+}
+
+impl LongPrefillScratch {
+    fn alloc(
+        ctx: &CudaContext,
+        cfg: &NemoChonkConfig,
+        max_win: usize,
+        micro_batch: usize,
+        max_u_bytes: usize,
+        max_d_bytes: usize,
+    ) -> Result<Self, String> {
+        let max_m_chunk = 512usize;
+        let latent = cfg.moe_latent_dim;
+        let exp_ffn = cfg.max_exp_ffn_dim().max(256);
+        let u_sz = max_u_bytes.max(64);
+        let d_sz = max_d_bytes.max(64);
+        Ok(Self {
+            max_win,
+            max_m_chunk,
+            latent_in: GpuBuf::alloc(ctx, max_win * latent * 4)?,
+            latent_acc: GpuBuf::alloc(ctx, max_win * latent * 4)?,
+            moe_mid: GpuBuf::alloc(ctx, max_m_chunk * exp_ffn * 4)?,
+            tok_idx: [GpuBuf::alloc(ctx, max_m_chunk * 4)?, GpuBuf::alloc(ctx, max_m_chunk * 4)?],
+            weights: [GpuBuf::alloc(ctx, max_m_chunk * 4)?, GpuBuf::alloc(ctx, max_m_chunk * 4)?],
+            exp_up: [GpuBuf::alloc(ctx, u_sz)?, GpuBuf::alloc(ctx, u_sz)?],
+            exp_down: [GpuBuf::alloc(ctx, d_sz)?, GpuBuf::alloc(ctx, d_sz)?],
+            h_tok_idx: [PinnedBuf::alloc(ctx, max_m_chunk * 4)?, PinnedBuf::alloc(ctx, max_m_chunk * 4)?],
+            h_weights: [PinnedBuf::alloc(ctx, max_m_chunk * 4)?, PinnedBuf::alloc(ctx, max_m_chunk * 4)?],
+            h_exp_up: [PinnedBuf::alloc(ctx, u_sz)?, PinnedBuf::alloc(ctx, u_sz)?],
+            h_exp_down: [PinnedBuf::alloc(ctx, d_sz)?, PinnedBuf::alloc(ctx, d_sz)?],
+            h_streams_stage: PinnedBuf::alloc(ctx, micro_batch * cfg.hc_mult * cfg.dim * 4)?,
+        })
+    }
+
+    fn free_with(&mut self, ctx: &CudaContext) {
+        self.latent_in.free_with(ctx);
+        self.latent_acc.free_with(ctx);
+        self.moe_mid.free_with(ctx);
+        for i in 0..2 {
+            self.tok_idx[i].free_with(ctx);
+            self.weights[i].free_with(ctx);
+            self.exp_up[i].free_with(ctx);
+            self.exp_down[i].free_with(ctx);
+            self.h_tok_idx[i].free_with(ctx);
+            self.h_weights[i].free_with(ctx);
+            self.h_exp_up[i].free_with(ctx);
+            self.h_exp_down[i].free_with(ctx);
+        }
+        self.h_streams_stage.free_with(ctx);
+    }
+}
+
 pub struct NemoChonkModel {
     pub gguf: GgufFile,
     pub cfg: NemoChonkConfig,
@@ -639,6 +706,8 @@ pub struct NemoChonkModel {
     p0_iters_per_ms: f64,
 
     scratch: NemoScratch,
+    ll_scratch: Option<LongPrefillScratch>,
+    all_moe_mxfp4: bool,
     cpu_q8_x: Vec<Vec<CpuQ8Block>>,
     cpu_q8_mid: Vec<Vec<CpuQ8Block>>,
     cpu_mid: Vec<f32>,
@@ -773,14 +842,25 @@ impl NemoChonkModel {
         let cpu_pool = Arc::new(CpuPool::new(cpu_threads));
         let max_seq = opts.max_ctx.max(64);
         let spec_batch = 8usize;
-        let max_batch_cap = if free_vram >= 6 * 1024 * 1024 * 1024 {
-            512
-        } else if free_vram >= 4 * 1024 * 1024 * 1024 {
-            256
+        // Micro-batch `max_batch` stays compact (<=128) so layer-by-layer streaming prefill gets
+        // an entire 12,288-token macro-window on GPU while keeping 430+ VRAM expert slots!
+        let max_batch_cap = if free_vram >= 5 * 1024 * 1024 * 1024 {
+            128
         } else {
             64
         };
         let max_batch = opts.max_batch.clamp(spec_batch, max_batch_cap);
+        let ll_max_win = if opts.max_batch >= 128 && max_seq > max_batch {
+            if free_vram >= 6 * 1024 * 1024 * 1024 {
+                12_288usize.min(max_seq)
+            } else if free_vram >= 4500 * 1024 * 1024 {
+                4_096usize.min(max_seq)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let need_dsa = max_seq > cfg.indexer_top_k;
 
         let n_gdp = (0..cfg.n_layers).filter(|&i| cfg.is_recurrent[i]).count();
@@ -789,7 +869,7 @@ impl NemoChonkModel {
         let n_dense = (0..cfg.n_layers).filter(|&i| cfg.ffn_dim[i] > 0).count();
 
         eprintln!(
-            "[load] {} ({} shard{}) | arch=NemoChonk | L={} (+{} MTP: {} GDP, {} MQA+DSA, {} MoE, {} Dense) D={} HC={} H={}/1 HD={} V={} | LatentMoE={}x{} L={} F={} | ctx={} prefill_B={} DSA={}",
+            "[load] {} ({} shard{}) | arch=NemoChonk | L={} (+{} MTP: {} GDP, {} MQA+DSA, {} MoE, {} Dense) D={} HC={} H={}/1 HD={} V={} | LatentMoE={}x{} L={} F={} | ctx={} prefill_W={} DSA={}",
             path.as_ref().file_name().unwrap_or_default().to_string_lossy(),
             gguf.shard_paths.len(),
             if gguf.shard_paths.len() == 1 { "" } else { "s" },
@@ -809,7 +889,7 @@ impl NemoChonkModel {
             cfg.moe_latent_dim,
             cfg.max_exp_ffn_dim(),
             max_seq,
-            max_batch,
+            if ll_max_win > 0 { ll_max_win } else { max_batch },
             if need_dsa { "active" } else { "bypass(<=2048)" },
         );
         eprintln!(
@@ -987,6 +1067,17 @@ impl NemoChonkModel {
         let scratch = NemoScratch::alloc(&cuda, &cfg, max_seq, max_batch, spec_batch, load_mtp)?;
         cuda.memset_zero(scratch.pending_h.ptr, scratch.pending_h.bytes)?;
 
+        let all_moe_mxfp4 = n_moe > 0
+            && layers.iter().all(|l| match &l.ffn {
+                NemoFfn::LatentMoe(m) => m.up_ty == GgmlType::MXFP4 && m.down_ty == GgmlType::MXFP4,
+                _ => true,
+            });
+        let ll_scratch = if all_moe_mxfp4 && ll_max_win > max_batch && max_u_bytes > 0 && max_d_bytes > 0 {
+            Some(LongPrefillScratch::alloc(&cuda, &cfg, ll_max_win, max_batch, max_u_bytes, max_d_bytes)?)
+        } else {
+            None
+        };
+
         // Optional built-in MTP block (`blk.40`)
         let mut mtp_ram_reserved = 0usize;
         let mtp = if load_mtp && cfg.has_mtp {
@@ -1162,6 +1253,8 @@ impl NemoChonkModel {
             trunk_vram_bytes_per_tok: trunk_vram_bytes,
             p0_iters_per_ms,
             scratch,
+            ll_scratch,
+            all_moe_mxfp4,
             cpu_q8_x,
             cpu_q8_mid,
             cpu_mid,
@@ -2327,6 +2420,699 @@ impl NemoChonkModel {
         Ok((None, n_logit_rows))
     }
 
+    /// Execute one MXFP4 expert `(up_ptr, down_ptr)` on GPU for ALL `routes: &[(u32, f32)]`
+    /// in the current macro-window, tiling `routes` in chunks of `ll.max_m_chunk` (512).
+    #[allow(clippy::too_many_arguments)]
+    fn run_mxfp4_expert_gpu(
+        &self,
+        ll: &LongPrefillScratch,
+        up_ptr: CuDevicePtr,
+        down_ptr: CuDevicePtr,
+        routes: &[(u32, f32)],
+        effn: usize,
+        latent: usize,
+        buf_slot: usize,
+    ) -> Result<(), String> {
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let stream = self.cuda.compute_stream;
+        let effn_i32 = effn as i32;
+        let latent_i32 = latent as i32;
+        for (ci, chunk) in routes.chunks(ll.max_m_chunk).enumerate() {
+            if ci > 0 {
+                self.cuda.sync_stream(stream)?;
+            }
+            let m = chunk.len();
+            let h_ti = unsafe { std::slice::from_raw_parts_mut(ll.h_tok_idx[buf_slot].ptr as *mut i32, m) };
+            let h_w = unsafe { std::slice::from_raw_parts_mut(ll.h_weights[buf_slot].ptr as *mut f32, m) };
+            for (j, &(ti, w)) in chunk.iter().enumerate() {
+                h_ti[j] = ti as i32;
+                h_w[j] = w;
+            }
+            self.cuda.h2d_async(ll.tok_idx[buf_slot].ptr, ll.h_tok_idx[buf_slot].ptr, m * 4, stream)?;
+            self.cuda.h2d_async(ll.weights[buf_slot].ptr, ll.h_weights[buf_slot].ptr, m * 4, stream)?;
+            self.kernels.nc_expert_gemm_up_act_mxfp4(
+                &self.cuda, up_ptr, ll.latent_in.ptr, ll.tok_idx[buf_slot].ptr,
+                ll.moe_mid.ptr, effn_i32, latent_i32, m as i32, self.cfg.relu_clamp, stream,
+            )?;
+            self.kernels.nc_expert_gemm_down_scatter_mxfp4(
+                &self.cuda, down_ptr, ll.moe_mid.ptr, ll.tok_idx[buf_slot].ptr,
+                ll.weights[buf_slot].ptr, ll.latent_acc.ptr, latent_i32, effn_i32, m as i32, stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Run a single GDP or DSA-MQA mixer layer for micro-batch `b_cnt` at `start_pos` with `commit = true`.
+    fn run_mixer_commit(
+        &self,
+        il: usize,
+        b_cnt: usize,
+        start_pos: usize,
+    ) -> Result<(), String> {
+        let stream = self.cuda.compute_stream;
+        let dim = self.cfg.dim as i32;
+        let b_i32 = b_cnt as i32;
+        let d_q = (self.cfg.ssm_n_group * self.cfg.ssm_d_state) as i32;
+        let d_k = (self.cfg.ssm_householder_count * self.cfg.ssm_n_group * self.cfg.ssm_d_state) as i32;
+        let d_v = (self.cfg.ssm_householder_count * self.cfg.ssm_d_inner) as i32;
+
+        match &self.layers[il].mixer {
+            NemoMixer::Gdp {
+                gdp_idx, wq, wk, wv, wo, wg, conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt_b, ssm_norm,
+            } => {
+                let st = &self.gdp_states[*gdp_idx];
+                self.kernels.gemv(&self.cuda, wq.ty, wq.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_q.ptr, 0, d_q, dim, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, wk.ty, wk.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_k.ptr, 0, d_k, dim, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, wv.ty, wv.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_v.ptr, 0, d_v, dim, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, wg.ty, wg.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_gate.ptr, 0, self.cfg.ssm_d_inner as i32, dim, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, ssm_alpha.ty, ssm_alpha.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_alpha.ptr, 0, self.cfg.ssm_n_group as i32, dim, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, ssm_beta.ty, ssm_beta.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_beta.ptr, 0, (self.cfg.ssm_householder_count * self.cfg.ssm_n_group) as i32, dim, b_i32, false, stream)?;
+
+                self.kernels.nc_gdp_conv1d_silu(
+                    &self.cuda, self.scratch.gdp_q.ptr, self.scratch.gdp_k.ptr, self.scratch.gdp_v.ptr,
+                    conv1d.ptr, st.conv.ptr, st.conv_pend.ptr, self.scratch.conv_out.ptr,
+                    d_q, d_k, d_v, b_i32, true, stream,
+                )?;
+                self.kernels.nc_gdp_step(
+                    &self.cuda, self.scratch.conv_out.ptr, self.scratch.gdp_alpha.ptr, self.scratch.gdp_beta.ptr,
+                    ssm_dt_b.ptr, ssm_a.ptr, st.s_state.ptr,
+                    st.pend_k.ptr, st.pend_v.ptr, st.pend_gb.ptr, self.scratch.gdp_out.ptr,
+                    self.cfg.ssm_n_group as i32, self.cfg.ssm_householder_count as i32, b_i32,
+                    self.cfg.ssm_decay_min, true, stream,
+                )?;
+                let wo_q8 = if wo.ty.uses_q8_1_gpu() { self.scratch.gdp_out_q8.ptr } else { 0 };
+                self.kernels.nc_gdp_gate_norm_q8_1(
+                    &self.cuda, self.scratch.gdp_out.ptr, self.scratch.gdp_gate.ptr, ssm_norm.ptr,
+                    self.scratch.gdp_out.ptr, wo_q8, self.cfg.ssm_n_group as i32, self.cfg.rms_eps, b_i32, stream,
+                )?;
+                self.kernels.gemv(
+                    &self.cuda, wo.ty, wo.buf.ptr, self.scratch.gdp_out.ptr, wo_q8,
+                    self.scratch.blk_out.ptr, 0, dim, self.cfg.ssm_d_inner as i32, b_i32, false, stream,
+                )?;
+            }
+            NemoMixer::DsaMqa { .. } => {
+                self.run_dsa_mqa_layer(il, b_cnt, start_pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Layer-by-Layer GPU-Streamed Long-Prompt Prefill!
+    ///
+    /// Flips the prefill loop to `layer-outer, micro-batch-inner` over a macro-window of up to
+    /// `12,288` tokens (`ll.max_win`). Every cold SSD expert is read **ONCE** per macro-window
+    /// instead of once per micro-batch, and computed on the GPU via 8-token tiled MXFP4 GEMM
+    /// overlapped behind async NVMe Direct I/O!
+    ///
+    /// Returns `Ok((gpu_argmax_if_last_and_greedy, aborted))`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_long_prefill<P>(
+        &mut self,
+        tokens: &[u32],
+        win_base: usize,
+        total_delta: usize,
+        reused: usize,
+        greedy_gpu_only: bool,
+        compute_logits: bool,
+        on_prefill: &mut P,
+    ) -> Result<(Option<u32>, bool), String>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+    {
+        let ll = self.ll_scratch.take().ok_or_else(|| "LongPrefillScratch not allocated".to_string())?;
+        let res = self.forward_long_prefill_inner(
+            &ll, tokens, win_base, total_delta, reused, greedy_gpu_only, compute_logits, on_prefill,
+        );
+        self.ll_scratch = Some(ll);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_long_prefill_inner<P>(
+        &mut self,
+        ll: &LongPrefillScratch,
+        tokens: &[u32],
+        win_base: usize,
+        total_delta: usize,
+        reused: usize,
+        greedy_gpu_only: bool,
+        compute_logits: bool,
+        on_prefill: &mut P,
+    ) -> Result<(Option<u32>, bool), String>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+    {
+        let win_len = tokens.len();
+        if win_len == 0 || win_len > ll.max_win {
+            return Err(format!("Long prefill window {win_len} out of range 1..={}", ll.max_win));
+        }
+        let start_pos = self.kv_pos;
+        if start_pos + win_len > self.max_seq {
+            return Err(format!("NemoChonk context overflow: {} + {} > {}", start_pos, win_len, self.max_seq));
+        }
+
+        let stream = self.cuda.compute_stream;
+        let dim = self.cfg.dim;
+        let hc = self.cfg.hc_mult;
+        let stride_s = hc * dim;
+        let latent = self.cfg.moe_latent_dim;
+        let n_exp = self.cfg.n_experts;
+        let top_k = self.cfg.n_experts_used;
+        let mb = self.scratch.max_batch;
+
+        // 1. Initialize wide residual streams [win_len, HC=3, D=3072] on host from token embeddings
+        let mut streams_host: Vec<f32> = vec![0.0f32; win_len * stride_s];
+        let mut off = 0usize;
+        while off < win_len {
+            let b = (win_len - off).min(mb);
+            self.fetch_tok_embeds(&tokens[off..off + b])?;
+            let h_emb = self.scratch.h_emb.as_f32_slice();
+            for bi in 0..b {
+                let src = &h_emb[bi * dim..(bi + 1) * dim];
+                let dst_tok = &mut streams_host[(off + bi) * stride_s..(off + bi + 1) * stride_s];
+                for s in 0..hc {
+                    dst_tok[s * dim..(s + 1) * dim].copy_from_slice(src);
+                }
+            }
+            off += b;
+        }
+
+        let mut last_gpu_poke = Instant::now();
+
+        // 2. Layer-by-Layer Forward across all 40 trunk layers!
+        for il in 0..self.cfg.n_layers {
+            self.vram_exp_cache.begin_step(&self.cuda)?;
+            if matches!(self.pending_demote, Some((_, ek, _)) if ek.layer as usize == il) {
+                self.flush_pending_demote()?;
+            }
+
+            let is_latent_moe = matches!(self.layers[il].ffn, NemoFfn::LatentMoe(_));
+            if !is_latent_moe {
+                // Dense or Mixer-only layer (no MoE / no SSD)
+                let mut m_off = 0usize;
+                while m_off < win_len {
+                    let b = (win_len - m_off).min(mb);
+                    let b_i32 = b as i32;
+                    let n_floats = b * stride_s;
+                    let stage_slice = unsafe {
+                        std::slice::from_raw_parts_mut(ll.h_streams_stage.ptr as *mut f32, n_floats)
+                    };
+                    stage_slice.copy_from_slice(&streams_host[m_off * stride_s..m_off * stride_s + n_floats]);
+                    self.cuda.h2d_async(self.scratch.streams.ptr, ll.h_streams_stage.ptr, n_floats * 4, stream)?;
+
+                    self.kernels.nc_hc_read_rms_q8_1(
+                        &self.cuda, self.scratch.streams.ptr,
+                        self.layers[il].hc_attn.read.ptr, self.layers[il].attn_norm.ptr,
+                        self.scratch.cur.ptr, self.scratch.cur_q8.ptr,
+                        dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                    )?;
+                    self.run_mixer_commit(il, b, start_pos + m_off)?;
+                    self.kernels.nc_hc_write(
+                        &self.cuda, self.scratch.streams.ptr,
+                        self.layers[il].hc_attn.mix.ptr, self.layers[il].hc_attn.write.ptr,
+                        self.scratch.blk_out.ptr, dim as i32, hc as i32, b_i32, stream,
+                    )?;
+
+                    if let NemoFfn::Dense { ref ffn_norm, ref hc_ffn, ref up, ref down, ffn_dim } = self.layers[il].ffn {
+                        self.kernels.nc_hc_read_rms_q8_1(
+                            &self.cuda, self.scratch.streams.ptr,
+                            hc_ffn.read.ptr, ffn_norm.ptr,
+                            self.scratch.cur.ptr, self.scratch.cur_q8.ptr,
+                            dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                        )?;
+                        self.kernels.gemv(
+                            &self.cuda, up.ty, up.buf.ptr,
+                            self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.ffn_mid.ptr,
+                            0, ffn_dim as i32, dim as i32, b_i32, false, stream,
+                        )?;
+                        let dn_q8 = if down.ty.uses_q8_1_gpu() { self.scratch.ffn_mid_q8.ptr } else { 0 };
+                        self.kernels.nc_clamped_relu2_q8_1(
+                            &self.cuda, self.scratch.ffn_mid.ptr, self.scratch.ffn_mid.ptr, dn_q8,
+                            ffn_dim as i32, self.cfg.relu_clamp, b_i32, stream,
+                        )?;
+                        self.kernels.gemv(
+                            &self.cuda, down.ty, down.buf.ptr,
+                            self.scratch.ffn_mid.ptr, dn_q8, self.scratch.blk_out.ptr,
+                            0, dim as i32, ffn_dim as i32, b_i32, false, stream,
+                        )?;
+                        self.kernels.nc_hc_write(
+                            &self.cuda, self.scratch.streams.ptr,
+                            hc_ffn.mix.ptr, hc_ffn.write.ptr,
+                            self.scratch.blk_out.ptr, dim as i32, hc as i32, b_i32, stream,
+                        )?;
+                    }
+
+                    self.cuda.d2h_async(ll.h_streams_stage.ptr, self.scratch.streams.ptr, n_floats * 4, stream)?;
+                    self.cuda.sync_stream(stream)?;
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts(ll.h_streams_stage.ptr as *const f32, n_floats)
+                    };
+                    streams_host[m_off * stride_s..m_off * stride_s + n_floats].copy_from_slice(out_slice);
+                    m_off += b;
+                }
+            } else {
+                // Latent Shortcut MoE Layer: Pass A (Mixer + Router + LatentDown) -> Pass B (GPU-Streamed MoE) -> Pass C (SharedExp + LatentUp + HCWrite)
+                let do_prof = (il == 5 || il == 20) && std::env::var("FERROUS_LL_PROFILE").is_ok();
+                let t_pa = Instant::now();
+                let mut routes_by_exp: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_exp];
+
+                // --- Pass A: micro-batch over `win_len` ---
+                let mut m_off = 0usize;
+                while m_off < win_len {
+                    let b = (win_len - m_off).min(mb);
+                    let b_i32 = b as i32;
+                    let n_floats = b * stride_s;
+                    let stage_slice = unsafe {
+                        std::slice::from_raw_parts_mut(ll.h_streams_stage.ptr as *mut f32, n_floats)
+                    };
+                    stage_slice.copy_from_slice(&streams_host[m_off * stride_s..m_off * stride_s + n_floats]);
+                    self.cuda.h2d_async(self.scratch.streams.ptr, ll.h_streams_stage.ptr, n_floats * 4, stream)?;
+
+                    self.kernels.nc_hc_read_rms_q8_1(
+                        &self.cuda, self.scratch.streams.ptr,
+                        self.layers[il].hc_attn.read.ptr, self.layers[il].attn_norm.ptr,
+                        self.scratch.cur.ptr, self.scratch.cur_q8.ptr,
+                        dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                    )?;
+                    if let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn {
+                        if let (Some(hc_moe_r), Some(pre_norm)) = (&moe.hc_moe_read, &moe.pre_exp_norm) {
+                            self.kernels.nc_hc_read_rms_q8_1(
+                                &self.cuda, self.scratch.streams.ptr,
+                                hc_moe_r.ptr, pre_norm.ptr,
+                                self.scratch.shortcut.ptr, self.scratch.shortcut_q8.ptr,
+                                dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                            )?;
+                        }
+                        self.kernels.gemv(
+                            &self.cuda, moe.router.ty, moe.router.buf.ptr,
+                            self.scratch.shortcut.ptr, self.scratch.shortcut_q8.ptr, self.scratch.router.ptr,
+                            0, n_exp as i32, dim as i32, b_i32, false, stream,
+                        )?;
+                        let lat_dst = ll.latent_in.ptr + (m_off * latent * 4) as u64;
+                        self.kernels.gemv(
+                            &self.cuda, moe.latent_down.ty, moe.latent_down.buf.ptr,
+                            self.scratch.shortcut.ptr, self.scratch.shortcut_q8.ptr, lat_dst,
+                            0, latent as i32, dim as i32, b_i32, false, stream,
+                        )?;
+                        self.cuda.d2h_async(self.scratch.h_router.ptr, self.scratch.router.ptr, b * n_exp * 4, stream)?;
+                    }
+
+                    self.run_mixer_commit(il, b, start_pos + m_off)?;
+                    self.kernels.nc_hc_write(
+                        &self.cuda, self.scratch.streams.ptr,
+                        self.layers[il].hc_attn.mix.ptr, self.layers[il].hc_attn.write.ptr,
+                        self.scratch.blk_out.ptr, dim as i32, hc as i32, b_i32, stream,
+                    )?;
+                    self.cuda.d2h_async(ll.h_streams_stage.ptr, self.scratch.streams.ptr, n_floats * 4, stream)?;
+                    self.cuda.sync_stream(stream)?;
+
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts(ll.h_streams_stage.ptr as *const f32, n_floats)
+                    };
+                    streams_host[m_off * stride_s..m_off * stride_s + n_floats].copy_from_slice(out_slice);
+
+                    let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                    let batch_routes = route_nemochonk_topk(
+                        self.scratch.h_router.as_f32_slice(),
+                        &moe.exp_probs_b_cpu,
+                        n_exp,
+                        top_k,
+                        b,
+                        self.cfg.router_bias_on_logits,
+                        self.cfg.expert_weights_norm,
+                        self.cfg.expert_weights_scale,
+                    );
+                    for (eid, rts) in batch_routes {
+                        let bucket = &mut routes_by_exp[eid];
+                        for (bi, w) in rts {
+                            bucket.push(((m_off + bi) as u32, w));
+                        }
+                    }
+                    m_off += b;
+                }
+
+                // --- Pass B: Stream EVERY active expert ONCE for all `win_len` tokens on GPU! ---
+                let dt_pa = dur_s(t_pa.elapsed());
+                let t_pb = Instant::now();
+                let mut dt_nvme_wait = 0.0f64;
+                let mut dt_gpu_moe = 0.0f64;
+                let effn = {
+                    let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                    moe.exp_ffn_dim
+                };
+                self.kernels.vec_zero(&self.cuda, ll.latent_acc.ptr, (win_len * latent) as i32, stream)?;
+
+                let mut vram_hits: Vec<(usize, VramExpertPtrs, Vec<(u32, f32)>)> = Vec::new();
+                let mut ram_hits: Vec<(usize, usize, Vec<(u32, f32)>)> = Vec::new();
+                let mut nvme_misses: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+                let mut protected_ram_slots: Vec<usize> = Vec::new();
+                let mut promo_candidates: Vec<(usize, usize)> = Vec::new();
+
+                for (eid, routes) in routes_by_exp.into_iter().enumerate() {
+                    if routes.is_empty() {
+                        continue;
+                    }
+                    let key = ExpertKey { layer: il as u16, expert: eid as u16 };
+                    for _ in 0..routes.len() {
+                        self.vram_exp_cache.record_hit(key);
+                    }
+                    if let Some(ptrs) = self.vram_exp_cache.get(key) {
+                        vram_hits.push((eid, ptrs, routes));
+                    } else if let Some(slot) = self.ram_exp_cache.touch(key) {
+                        promo_candidates.push((eid, routes.len()));
+                        protected_ram_slots.push(slot);
+                        ram_hits.push((eid, slot, routes));
+                    } else {
+                        promo_candidates.push((eid, routes.len()));
+                        nvme_misses.push((eid, routes));
+                    }
+                }
+
+                let max_exp_per_wave = 16usize;
+                let alloc_and_submit_wave = |e0: usize, e1: usize,
+                                             prot: &[usize],
+                                             hit_counts: &[u32],
+                                             nvme: &mut MultiShardNvmeReader,
+                                             ram: &mut RamExpertCache,
+                                             locs: &[NemoExpertDiskLoc],
+                                             misses: &[(usize, Vec<(u32, f32)>)],
+                                             il_u16: u16,
+                                             n_exp: usize| -> Result<Vec<usize>, String> {
+                    let mut wave_prot: Vec<usize> = Vec::with_capacity(prot.len() + (e1 - e0));
+                    wave_prot.extend_from_slice(prot);
+                    let mut slots = Vec::with_capacity(e1 - e0);
+                    let mut reqs: Vec<ShardDirectReadRaw> = Vec::with_capacity((e1 - e0) * 2);
+                    for k in e0..e1 {
+                        let eid = misses[k].0;
+                        let key = ExpertKey { layer: il_u16, expert: eid as u16 };
+                        let slot = ram.alloc_slot_lfu(key, &wave_prot, hit_counts, n_exp);
+                        wave_prot.push(slot);
+                        slots.push(slot);
+                        let loc = locs[eid];
+                        let (_, _, up, uc, dp, dc) = ram.slot_direct_raw_ptrs(slot);
+                        reqs.push(ShardDirectReadRaw {
+                            shard_idx: loc.up_shard,
+                            req: DirectReadRaw { file_offset: loc.up_off, raw_dst: up, raw_cap: uc, exact_len: loc.up_bytes },
+                        });
+                        reqs.push(ShardDirectReadRaw {
+                            shard_idx: loc.down_shard,
+                            req: DirectReadRaw { file_offset: loc.down_off, raw_dst: dp, raw_cap: dc, exact_len: loc.down_bytes },
+                        });
+                    }
+                    let skips = nvme.submit_direct_wave(&reqs)?;
+                    for (i, &slot) in slots.iter().enumerate() {
+                        ram.set_head_skips(slot, [0, skips[i * 2], skips[i * 2 + 1]]);
+                    }
+                    Ok(slots)
+                };
+
+                // 1. Kick off NVMe Wave 0 immediately BEFORE running VRAM + RAM hits!
+                let mut cur_e0 = 0usize;
+                let mut cur_e1 = max_exp_per_wave.min(nvme_misses.len());
+                let mut cur_slots = if !nvme_misses.is_empty() {
+                    let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                    alloc_and_submit_wave(
+                        cur_e0, cur_e1, &protected_ram_slots, &self.vram_exp_cache.hit_counts,
+                        &mut self.nvme_reader, &mut self.ram_exp_cache,
+                        &moe.expert_locs, &nvme_misses, il as u16, n_exp,
+                    )?
+                } else {
+                    Vec::new()
+                };
+
+                // 2. Run all Tier-0 VRAM hits directly on GPU (0 PCIe copies, 0 SSD!)
+                let mut launch_idx = 0usize;
+                for &(_, ptrs, ref routes) in &vram_hits {
+                    let buf_slot = launch_idx & 1;
+                    if buf_slot == 0 && launch_idx > 0 {
+                        self.cuda.sync_stream(stream)?;
+                    }
+                    self.run_mxfp4_expert_gpu(ll, ptrs.up, ptrs.down, routes, effn, latent, buf_slot)?;
+                    launch_idx += 1;
+                }
+
+                // 3. Stream & run all Tier-1 RAM hits on GPU via double-buffered pinned DMA!
+                for &(eid, slot, ref routes) in &ram_hits {
+                    let buf_slot = launch_idx & 1;
+                    if buf_slot == 0 && launch_idx > 0 {
+                        self.cuda.sync_stream(stream)?;
+                    }
+                    let loc = {
+                        let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                        moe.expert_locs[eid]
+                    };
+                    let (_, ub, db) = self.ram_exp_cache.slot_slices_sized(slot, 0, loc.up_bytes, loc.down_bytes);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ub.as_ptr(), ll.h_exp_up[buf_slot].ptr, loc.up_bytes);
+                        std::ptr::copy_nonoverlapping(db.as_ptr(), ll.h_exp_down[buf_slot].ptr, loc.down_bytes);
+                    }
+                    self.cuda.h2d_async(ll.exp_up[buf_slot].ptr, ll.h_exp_up[buf_slot].ptr, loc.up_bytes, stream)?;
+                    self.cuda.h2d_async(ll.exp_down[buf_slot].ptr, ll.h_exp_down[buf_slot].ptr, loc.down_bytes, stream)?;
+                    self.run_mxfp4_expert_gpu(ll, ll.exp_up[buf_slot].ptr, ll.exp_down[buf_slot].ptr, routes, effn, latent, buf_slot)?;
+                    launch_idx += 1;
+                }
+
+                // 4. Stream Tier-2 NVMe waves (16 experts/wave) -> PCIe DMA -> RTX GPU GEMM overlapped behind next NVMe wave!
+                if !nvme_misses.is_empty() {
+                    loop {
+                        let tw = Instant::now();
+                        let _io_b = self.nvme_reader.finish_direct_wave()?;
+                        dt_nvme_wait += dur_s(tw.elapsed());
+                        let next_e0 = cur_e1;
+                        let next_e1 = (cur_e1 + max_exp_per_wave).min(nvme_misses.len());
+                        let has_next_wave = next_e0 < next_e1;
+                        let next_slots = if has_next_wave {
+                            let ts = Instant::now();
+                            let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                            let s = alloc_and_submit_wave(
+                                next_e0, next_e1, &cur_slots, &self.vram_exp_cache.hit_counts,
+                                &mut self.nvme_reader, &mut self.ram_exp_cache,
+                                &moe.expert_locs, &nvme_misses, il as u16, n_exp,
+                            )?;
+                            dt_nvme_wait += dur_s(ts.elapsed());
+                            s
+                        } else {
+                            Vec::new()
+                        };
+
+                        let tg = Instant::now();
+                        for (i, k) in (cur_e0..cur_e1).enumerate() {
+                            let eid = nvme_misses[k].0;
+                            let slot = cur_slots[i];
+                            let routes = &nvme_misses[k].1;
+                            let buf_slot = launch_idx & 1;
+                            if buf_slot == 0 && launch_idx > 0 {
+                                self.cuda.sync_stream(stream)?;
+                            }
+                            let loc = {
+                                let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                                moe.expert_locs[eid]
+                            };
+                            let (_, ub, db) = self.ram_exp_cache.slot_slices_sized(slot, 0, loc.up_bytes, loc.down_bytes);
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(ub.as_ptr(), ll.h_exp_up[buf_slot].ptr, loc.up_bytes);
+                                std::ptr::copy_nonoverlapping(db.as_ptr(), ll.h_exp_down[buf_slot].ptr, loc.down_bytes);
+                            }
+                            self.cuda.h2d_async(ll.exp_up[buf_slot].ptr, ll.h_exp_up[buf_slot].ptr, loc.up_bytes, stream)?;
+                            self.cuda.h2d_async(ll.exp_down[buf_slot].ptr, ll.h_exp_down[buf_slot].ptr, loc.down_bytes, stream)?;
+                            self.run_mxfp4_expert_gpu(ll, ll.exp_up[buf_slot].ptr, ll.exp_down[buf_slot].ptr, routes, effn, latent, buf_slot)?;
+                            launch_idx += 1;
+                        }
+                        self.cuda.sync_stream(stream)?;
+                        dt_gpu_moe += dur_s(tg.elapsed());
+
+                        if !has_next_wave {
+                            break;
+                        }
+                        self.poke_p0_if_needed(&mut last_gpu_poke)?;
+                        cur_e0 = next_e0;
+                        cur_e1 = next_e1;
+                        cur_slots = next_slots;
+                    }
+                } else {
+                    self.cuda.sync_stream(stream)?;
+                }
+
+                // 5. Promote top-4 hottest RAM experts into Tier-0 VRAM so decode starts warm!
+                if !promo_candidates.is_empty() && self.vram_exp_cache.num_slots > 0 {
+                    promo_candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                    let max_promos = if self.vram_exp_cache.has_empty_slots() { 8 } else { 4 };
+                    let mut promoted_cnt = 0usize;
+                    for &(eid, _) in &promo_candidates {
+                        if promoted_cnt >= max_promos {
+                            break;
+                        }
+                        let key = ExpertKey { layer: il as u16, expert: eid as u16 };
+                        let Some(slot) = self.ram_exp_cache.touch(key) else {
+                            continue;
+                        };
+                        if self.pending_demote.is_some() && !self.vram_exp_cache.has_empty_slots() {
+                            self.flush_pending_demote()?;
+                        }
+                        let loc = {
+                            let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                            moe.expert_locs[eid]
+                        };
+                        let (gb, ub, db) = self.ram_exp_cache.slot_slices_sized(slot, 0, loc.up_bytes, loc.down_bytes);
+                        let (promoted, evicted) = self.vram_exp_cache.maybe_promote_or_swap(&self.cuda, key, gb, ub, db)?;
+                        if promoted {
+                            if let Some(ev_key) = evicted {
+                                let ev_loc = {
+                                    let NemoFfn::LatentMoe(ref moe) = self.layers[ev_key.layer as usize].ffn else { unreachable!() };
+                                    moe.expert_locs[ev_key.expert as usize]
+                                };
+                                self.ram_exp_cache.reserve_for_demote(slot, key);
+                                self.pending_demote = Some((slot, ev_key, ev_loc));
+                            } else {
+                                self.ram_exp_cache.remove(key);
+                            }
+                            promoted_cnt += 1;
+                        }
+                    }
+                }
+
+                // --- Pass C: Shared Expert + RMSNorm(ll.latent_acc) -> LatentUp -> HCWrite ---
+                let dt_pb = dur_s(t_pb.elapsed());
+                let t_pc = Instant::now();
+                let mut m_off = 0usize;
+                while m_off < win_len {
+                    let b = (win_len - m_off).min(mb);
+                    let b_i32 = b as i32;
+                    let n_floats = b * stride_s;
+                    let stage_slice = unsafe {
+                        std::slice::from_raw_parts_mut(ll.h_streams_stage.ptr as *mut f32, n_floats)
+                    };
+                    stage_slice.copy_from_slice(&streams_host[m_off * stride_s..m_off * stride_s + n_floats]);
+                    self.cuda.h2d_async(self.scratch.streams.ptr, ll.h_streams_stage.ptr, n_floats * 4, stream)?;
+
+                    let NemoFfn::LatentMoe(ref moe) = self.layers[il].ffn else { unreachable!() };
+                    let hc_ffn = moe.hc_ffn.as_ref().unwrap();
+                    self.kernels.nc_hc_read_rms_q8_1(
+                        &self.cuda, self.scratch.streams.ptr,
+                        hc_ffn.read.ptr, moe.ffn_norm.ptr,
+                        self.scratch.cur.ptr, self.scratch.cur_q8.ptr,
+                        dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                    )?;
+                    self.kernels.gemv(
+                        &self.cuda, moe.shexp_up.ty, moe.shexp_up.buf.ptr,
+                        self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.ffn_mid.ptr,
+                        0, moe.exp_ffn_dim as i32, dim as i32, b_i32, false, stream,
+                    )?;
+                    let sh_q8 = if moe.shexp_down.ty.uses_q8_1_gpu() { self.scratch.ffn_mid_q8.ptr } else { 0 };
+                    self.kernels.nc_clamped_relu2_q8_1(
+                        &self.cuda, self.scratch.ffn_mid.ptr, self.scratch.ffn_mid.ptr, sh_q8,
+                        moe.exp_ffn_dim as i32, self.cfg.relu_clamp, b_i32, stream,
+                    )?;
+                    self.kernels.gemv(
+                        &self.cuda, moe.shexp_down.ty, moe.shexp_down.buf.ptr,
+                        self.scratch.ffn_mid.ptr, sh_q8, self.scratch.shexp_out.ptr,
+                        0, dim as i32, moe.exp_ffn_dim as i32, b_i32, false, stream,
+                    )?;
+
+                    let lat_acc_slice = ll.latent_acc.ptr + (m_off * latent * 4) as u64;
+                    let lu_q8 = if moe.latent_up.ty.uses_q8_1_gpu() { self.scratch.latent_norm_q8.ptr } else { 0 };
+                    if lu_q8 != 0 {
+                        self.kernels.rms_norm_and_q8_1(
+                            &self.cuda, lat_acc_slice, moe.routed_norm.ptr,
+                            self.scratch.latent_norm.ptr, lu_q8, latent as i32, self.cfg.rms_eps, b_i32, stream,
+                        )?;
+                    } else {
+                        self.kernels.rms_norm(
+                            &self.cuda, lat_acc_slice, moe.routed_norm.ptr,
+                            self.scratch.latent_norm.ptr, latent as i32, self.cfg.rms_eps, b_i32, stream,
+                        )?;
+                    }
+                    self.kernels.gemv(
+                        &self.cuda, moe.latent_up.ty, moe.latent_up.buf.ptr,
+                        self.scratch.latent_norm.ptr, lu_q8, self.scratch.blk_out.ptr,
+                        0, dim as i32, latent as i32, b_i32, false, stream,
+                    )?;
+                    self.kernels.vec_add(&self.cuda, self.scratch.blk_out.ptr, self.scratch.shexp_out.ptr, (b * dim) as i32, stream)?;
+                    self.kernels.nc_hc_write(
+                        &self.cuda, self.scratch.streams.ptr,
+                        hc_ffn.mix.ptr, hc_ffn.write.ptr,
+                        self.scratch.blk_out.ptr, dim as i32, hc as i32, b_i32, stream,
+                    )?;
+                    self.cuda.d2h_async(ll.h_streams_stage.ptr, self.scratch.streams.ptr, n_floats * 4, stream)?;
+                    self.cuda.sync_stream(stream)?;
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts(ll.h_streams_stage.ptr as *const f32, n_floats)
+                    };
+                    streams_host[m_off * stride_s..m_off * stride_s + n_floats].copy_from_slice(out_slice);
+                    m_off += b;
+                }
+                if do_prof {
+                    let dt_pc = dur_s(t_pc.elapsed());
+                    eprintln!(
+                        "[ll_prof blk.{il}] W={win_len} | PassA={:.0}ms | PassB={:.0}ms (nvme_wait={:.0}ms, wave_gpu={:.0}ms, vram={} ram={} nvme={}) | PassC={:.0}ms",
+                        dt_pa * 1000.0, dt_pb * 1000.0, dt_nvme_wait * 1000.0, dt_gpu_moe * 1000.0,
+                        vram_hits.len(), ram_hits.len(), nvme_misses.len(), dt_pc * 1000.0,
+                    );
+                }
+            }
+
+            // Live per-layer progress & SSE keep-alive / disconnect abort!
+            let is_final_layer = il + 1 == self.cfg.n_layers;
+            let raw_done = win_base + ((il + 1) * win_len) / self.cfg.n_layers;
+            let report_done = if is_final_layer && compute_logits {
+                raw_done.min(total_delta.saturating_sub(1))
+            } else {
+                raw_done.min(total_delta.saturating_sub(1))
+            };
+            if report_done > 0 && !on_prefill(report_done, total_delta, reused) {
+                self.reset_cache()?;
+                return Ok((None, true));
+            }
+        }
+
+        // 3. Commit window tokens + compute logits for final token if this is the last window!
+        self.kv_pos = start_pos + win_len;
+        self.tok_history.extend_from_slice(tokens);
+
+        if !compute_logits {
+            if !on_prefill(win_base + win_len, total_delta, reused) {
+                return Ok((None, true));
+            }
+            return Ok((None, false));
+        }
+
+        let last_off = (win_len - 1) * stride_s;
+        let stage_last = unsafe {
+            std::slice::from_raw_parts_mut(ll.h_streams_stage.ptr as *mut f32, stride_s)
+        };
+        stage_last.copy_from_slice(&streams_host[last_off..last_off + stride_s]);
+        self.cuda.h2d_async(self.scratch.streams.ptr, ll.h_streams_stage.ptr, stride_s * 4, stream)?;
+
+        let head_q8 = if self.lm_head.ty.uses_q8_1_gpu() { self.scratch.cur_q8.ptr } else { 0 };
+        self.kernels.nc_hc_read_rms_q8_1(
+            &self.cuda, self.scratch.streams.ptr,
+            self.hc_head_read.ptr, self.output_norm.ptr,
+            self.scratch.h_nextn.ptr, head_q8,
+            dim as i32, hc as i32, self.cfg.rms_eps, 1, stream,
+        )?;
+        self.kernels.gemv(
+            &self.cuda, self.lm_head.ty, self.lm_head.buf.ptr,
+            self.scratch.h_nextn.ptr, head_q8, self.scratch.logits.ptr,
+            0, self.cfg.vocab_size as i32, dim as i32, 1, false, stream,
+        )?;
+
+        let gpu_arg = if greedy_gpu_only {
+            self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, 1, stream)?;
+            self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, 4, stream)?;
+            self.cuda.sync_stream(stream)?;
+            Some(unsafe { *(self.scratch.h_argmax.ptr as *const i32) } as u32)
+        } else {
+            self.cuda.d2h_async(self.scratch.h_logits.ptr, self.scratch.logits.ptr, self.cfg.vocab_size * 4, stream)?;
+            self.cuda.sync_stream(stream)?;
+            None
+        };
+
+        let aborted = !on_prefill(win_base + win_len, total_delta, reused);
+        Ok((gpu_arg, aborted))
+    }
+
     /// Zero-copy speculative rollback commit: replays ONLY `n_keep * 3` pending updates into all 32 GDP states!
     pub fn commit_speculative(&mut self, accepted_tokens: &[u32]) -> Result<(), String> {
         let n_keep = accepted_tokens.len();
@@ -2673,59 +3459,101 @@ impl NemoChonkModel {
         let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         history.extend_from_slice(prompt_tokens);
 
-        // 1. Batched Prefill (delta tokens only when prefix cache hit!)
+        // 1. Batched Prefill (uses Layer-by-Layer GPU-Streamed Prefill for long prompts!)
         let t_prompt = Instant::now();
         let mut first_tok = 0u32;
-        let mut idx = 0usize;
-        while idx < delta_tokens.len() {
-            let end = (idx + self.scratch.max_batch).min(delta_tokens.len());
-            let chunk = &delta_tokens[idx..end];
-            let is_last = end == delta_tokens.len();
-            let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, is_last, &mut stats)?;
-            if use_mtp {
-                // Feed MTP KV catchup in sub-chunks of `spec_batch`!
-                let stream = self.cuda.compute_stream;
-                let mut m0 = 0usize;
-                while m0 < chunk.len() {
-                    let m1 = (m0 + self.scratch.spec_batch).min(chunk.len());
-                    let sub = &chunk[m0..m1];
-                    self.cuda.d2d_async(self.scratch.mtp_attn_res.ptr, self.scratch.pending_h.ptr, dim_bytes, stream)?;
-                    if sub.len() > 1 {
+        let use_layer_prefill = self.ll_scratch.is_some()
+            && self.all_moe_mxfp4
+            && !use_mtp
+            && delta_tokens.len() > self.scratch.max_batch;
+
+        if use_layer_prefill {
+            let max_win = self.ll_scratch.as_ref().unwrap().max_win;
+            let mut idx = 0usize;
+            while idx < delta_tokens.len() {
+                let end = (idx + max_win).min(delta_tokens.len());
+                let win = &delta_tokens[idx..end];
+                let is_last = end == delta_tokens.len();
+                let (gpu_arg, aborted) = self.forward_long_prefill(
+                    win,
+                    idx,
+                    delta_tokens.len(),
+                    reused,
+                    greedy_fast && is_last,
+                    is_last,
+                    &mut on_prefill,
+                )?;
+                if aborted {
+                    let t_p = dur_s(t_prompt.elapsed());
+                    stats.prompt_tokens = idx;
+                    stats.prompt_time_s = t_p;
+                    stats.ttft_ms = t_p * 1000.0;
+                    stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+                    stats.peak_ram_bytes = get_process_ram_bytes().1;
+                    return Ok((Vec::new(), reused, stats));
+                }
+                if is_last {
+                    first_tok = if let Some(t) = gpu_arg {
+                        t
+                    } else {
+                        let logits = self.logits_row_mut(0);
+                        sampler.sample(logits, &history)
+                    };
+                }
+                idx = end;
+            }
+        } else {
+            let mut idx = 0usize;
+            while idx < delta_tokens.len() {
+                let end = (idx + self.scratch.max_batch).min(delta_tokens.len());
+                let chunk = &delta_tokens[idx..end];
+                let is_last = end == delta_tokens.len();
+                let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, is_last, &mut stats)?;
+                if use_mtp {
+                    // Feed MTP KV catchup in sub-chunks of `spec_batch`!
+                    let stream = self.cuda.compute_stream;
+                    let mut m0 = 0usize;
+                    while m0 < chunk.len() {
+                        let m1 = (m0 + self.scratch.spec_batch).min(chunk.len());
+                        let sub = &chunk[m0..m1];
+                        self.cuda.d2d_async(self.scratch.mtp_attn_res.ptr, self.scratch.pending_h.ptr, dim_bytes, stream)?;
+                        if sub.len() > 1 {
+                            self.cuda.d2d_async(
+                                self.scratch.mtp_attn_res.ptr + dim_bytes as u64,
+                                self.scratch.h_nextn.ptr + (m0 * dim_bytes) as u64,
+                                (sub.len() - 1) * dim_bytes,
+                                stream,
+                            )?;
+                        }
                         self.cuda.d2d_async(
-                            self.scratch.mtp_attn_res.ptr + dim_bytes as u64,
-                            self.scratch.h_nextn.ptr + (m0 * dim_bytes) as u64,
-                            (sub.len() - 1) * dim_bytes,
+                            self.scratch.pending_h.ptr,
+                            self.scratch.h_nextn.ptr + ((m1 - 1) * dim_bytes) as u64,
+                            dim_bytes,
                             stream,
                         )?;
+                        self.cuda.sync_stream(stream)?;
+                        let _ = self.forward_mtp_tokens(sub, self.scratch.mtp_attn_res.ptr, reused + idx + m0, false, &mut stats)?;
+                        m0 = m1;
                     }
-                    self.cuda.d2d_async(
-                        self.scratch.pending_h.ptr,
-                        self.scratch.h_nextn.ptr + ((m1 - 1) * dim_bytes) as u64,
-                        dim_bytes,
-                        stream,
-                    )?;
-                    self.cuda.sync_stream(stream)?;
-                    let _ = self.forward_mtp_tokens(sub, self.scratch.mtp_attn_res.ptr, reused + idx + m0, false, &mut stats)?;
-                    m0 = m1;
                 }
-            }
-            if is_last {
-                first_tok = if let Some(t) = gpu_arg {
-                    t
-                } else {
-                    let logits = self.logits_row_mut(0);
-                    sampler.sample(logits, &history)
-                };
-            }
-            idx = end;
-            if !on_prefill(idx, delta_tokens.len(), reused) {
-                let t_p = dur_s(t_prompt.elapsed());
-                stats.prompt_tokens = idx;
-                stats.prompt_time_s = t_p;
-                stats.ttft_ms = t_p * 1000.0;
-                stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
-                stats.peak_ram_bytes = get_process_ram_bytes().1;
-                return Ok((Vec::new(), reused, stats));
+                if is_last {
+                    first_tok = if let Some(t) = gpu_arg {
+                        t
+                    } else {
+                        let logits = self.logits_row_mut(0);
+                        sampler.sample(logits, &history)
+                    };
+                }
+                idx = end;
+                if !on_prefill(idx, delta_tokens.len(), reused) {
+                    let t_p = dur_s(t_prompt.elapsed());
+                    stats.prompt_tokens = idx;
+                    stats.prompt_time_s = t_p;
+                    stats.ttft_ms = t_p * 1000.0;
+                    stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+                    stats.peak_ram_bytes = get_process_ram_bytes().1;
+                    return Ok((Vec::new(), reused, stats));
+                }
             }
         }
         let t_p = dur_s(t_prompt.elapsed());
@@ -2946,6 +3774,10 @@ impl Drop for NemoChonkModel {
         let _ = self.cuda.sync_stream(self.cuda.compute_stream);
         let _ = self.cuda.sync_stream(self.cuda.copy_stream);
         self.vram_exp_cache.free_with(&self.cuda);
+        let ll_taken = self.ll_scratch.take();
+        if let Some(mut ll) = ll_taken {
+            ll.free_with(&self.cuda);
+        }
         self.scratch.free_with(&self.cuda);
         self.hc_head_read.free_with(&self.cuda);
         self.output_norm.free_with(&self.cuda);

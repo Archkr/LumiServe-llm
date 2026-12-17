@@ -177,6 +177,8 @@ pub struct GpuKernels {
     pub fn_nc_dsa_scores: CuFunction,
     pub fn_nc_dsa_mqa: CuFunction,
     pub fn_nc_mtp_eh_concat: CuFunction,
+    pub fn_nc_exp_gemm_up_mxfp4: CuFunction,
+    pub fn_nc_exp_gemm_down_mxfp4: CuFunction,
 }
 
 unsafe impl Send for GpuKernels {}
@@ -308,6 +310,8 @@ impl GpuKernels {
             fn_nc_dsa_scores: ctx.get_fn(mod_nemochonk, "nemochonk_dsa_indexer_scores")?,
             fn_nc_dsa_mqa: ctx.get_fn(mod_nemochonk, "nemochonk_dsa_sparse_mqa_f16")?,
             fn_nc_mtp_eh_concat: ctx.get_fn(mod_nemochonk, "nemochonk_mtp_eh_concat_q8_1")?,
+            fn_nc_exp_gemm_up_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_expert_gemm_up_act_mxfp4")?,
+            fn_nc_exp_gemm_down_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_expert_gemm_down_scatter_mxfp4")?,
 
             _mod_gemv: mod_gemv,
             _mod_ops: mod_ops,
@@ -2065,5 +2069,43 @@ impl GpuKernels {
             &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_nc_mtp_eh_concat, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_expert_gemm_up_act_mxfp4(
+        &self, ctx: &CudaContext, w_up: CuDevicePtr, x_in: CuDevicePtr, tok_idx: CuDevicePtr,
+        y_mid: CuDevicePtr, n: i32, k: i32, m: i32, limit: f32, stream: CuStream,
+    ) -> Result<(), String> {
+        if m <= 0 {
+            return Ok(());
+        }
+        let mut a0 = w_up; let mut a1 = x_in; let mut a2 = tok_idx; let mut a3 = y_mid;
+        let mut a4 = n; let mut a5 = k; let mut a6 = m; let mut a7 = limit;
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_exp_gemm_up_mxfp4, (((n + 63) / 64) as u32, ((m + 31) / 32) as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_expert_gemm_down_scatter_mxfp4(
+        &self, ctx: &CudaContext, w_down: CuDevicePtr, x_mid: CuDevicePtr, tok_idx: CuDevicePtr,
+        weights: CuDevicePtr, y_acc: CuDevicePtr, n: i32, k: i32, m: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        if m <= 0 {
+            return Ok(());
+        }
+        let mut a0 = w_down; let mut a1 = x_mid; let mut a2 = tok_idx; let mut a3 = weights;
+        let mut a4 = y_acc; let mut a5 = n; let mut a6 = k; let mut a7 = m;
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_exp_gemm_down_mxfp4, (((n + 63) / 64) as u32, ((m + 31) / 32) as u32, 1), (128, 1, 1), 0, stream, &mut args)
     }
 }

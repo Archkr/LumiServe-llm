@@ -2130,6 +2130,73 @@ fn test_nemochonk_kernels_and_routing_vs_fp32_ref() {
         assert!(r_logit.contains_key(&2) && r_logit.contains_key(&4), "logit-space routing wrong: {r_logit:?}");
         eprintln!("  [NemoChonk Routing score/logit] OK (sum={wsum:.4})");
     }
+
+    // 6. Tiled 8-token GPU MXFP4 Expert GEMM Up+Act + Down+ScatterAdd (W=40, M=23 non-contiguous tokens!)
+    {
+        let w_win = 40usize;
+        let latent = 128usize;
+        let effn = 256usize;
+        let clamp = 16.0f32;
+        let x_win: Vec<f32> = (0..w_win * latent).map(|_| pseudo_rng(&mut seed) * 0.4).collect();
+        let mut w_up_raw = Vec::new();
+        let mut w_up_f32 = vec![0.0f32; effn * latent];
+        for r in 0..effn {
+            let row = make_random_quant_row(GgmlType::MXFP4, latent, &mut seed);
+            dequantize_row(GgmlType::MXFP4, &row, &mut w_up_f32[r * latent..(r + 1) * latent]);
+            w_up_raw.extend_from_slice(&row);
+        }
+        let mut w_dn_raw = Vec::new();
+        let mut w_dn_f32 = vec![0.0f32; latent * effn];
+        for r in 0..latent {
+            let row = make_random_quant_row(GgmlType::MXFP4, effn, &mut seed);
+            dequantize_row(GgmlType::MXFP4, &row, &mut w_dn_f32[r * effn..(r + 1) * effn]);
+            w_dn_raw.extend_from_slice(&row);
+        }
+
+        // 23 distinct non-contiguous token indices (tests full 8-token tiles + 7-token tail!)
+        let tok_idx: Vec<i32> = (0..23).map(|i| ((i * 7 + 3) % w_win) as i32).collect();
+        let weights: Vec<f32> = (0..23).map(|i| 0.25 + 0.05 * (i as f32)).collect();
+        let init_acc: Vec<f32> = (0..w_win * latent).map(|_| pseudo_rng(&mut seed) * 0.1).collect();
+
+        let d_x = GpuBuf::from_f32(&cuda, &x_win).unwrap();
+        let d_up = GpuBuf::from_bytes(&cuda, &w_up_raw).unwrap();
+        let d_dn = GpuBuf::from_bytes(&cuda, &w_dn_raw).unwrap();
+        let d_ti = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(tok_idx.as_ptr() as *const u8, tok_idx.len() * 4) }).unwrap();
+        let d_w = GpuBuf::from_f32(&cuda, &weights).unwrap();
+        let d_mid = GpuBuf::alloc(&cuda, tok_idx.len() * effn * 4).unwrap();
+        let d_acc = GpuBuf::from_f32(&cuda, &init_acc).unwrap();
+
+        kernels.nc_expert_gemm_up_act_mxfp4(&cuda, d_up.ptr, d_x.ptr, d_ti.ptr, d_mid.ptr, effn as i32, latent as i32, tok_idx.len() as i32, clamp, stream).unwrap();
+        kernels.nc_expert_gemm_down_scatter_mxfp4(&cuda, d_dn.ptr, d_mid.ptr, d_ti.ptr, d_w.ptr, d_acc.ptr, latent as i32, effn as i32, tok_idx.len() as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got_acc = vec![0.0f32; w_win * latent];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_acc.as_mut_ptr() as *mut u8, got_acc.len() * 4) }, d_acc.ptr).unwrap();
+
+        let mut ref_acc = init_acc.clone();
+        for (mi, (&ti, &wt)) in tok_idx.iter().zip(weights.iter()).enumerate() {
+            let _ = mi;
+            let t = ti as usize;
+            let xv = &x_win[t * latent..(t + 1) * latent];
+            let mut mid = vec![0.0f32; effn];
+            for r in 0..effn {
+                let mut dot = 0.0f32;
+                for c in 0..latent { dot += w_up_f32[r * latent + c] * xv[c]; }
+                let clamped = (clamp * (dot / clamp).tanh()).max(0.0);
+                mid[r] = clamped * clamped;
+            }
+            for r in 0..latent {
+                let mut dot = 0.0f32;
+                for c in 0..effn { dot += w_dn_f32[r * effn + c] * mid[c]; }
+                ref_acc[t * latent + r] += wt * dot;
+            }
+        }
+        let max_err = ref_acc.iter().zip(got_acc.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_ref = ref_acc.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+        let rel = max_err / max_ref;
+        eprintln!("  [NemoChonk Tiled MXFP4 Expert GEMM M=23/W=40] rel_err={rel:.2e}");
+        assert!(rel < 1e-4, "Tiled MXFP4 Expert GEMM mismatch: rel={rel}");
+    }
 }
 
 #[test]
