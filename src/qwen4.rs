@@ -2933,6 +2933,7 @@ impl Qwen4Model {
             max_new_tokens,
             sampler,
             spec_mode,
+            |_, _, _| true,
             |tok, tkr| {
                 on_token(tok, tkr);
                 true
@@ -2948,6 +2949,7 @@ impl Qwen4Model {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        mut on_prefill: impl FnMut(usize, usize, usize) -> bool,
         mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
     ) -> Result<(Vec<u32>, usize, RunStats), String> {
         let mut stats = RunStats::default();
@@ -3028,6 +3030,15 @@ impl Qwen4Model {
                 };
             }
             idx = end;
+            if !on_prefill(idx, delta_tokens.len(), reused) {
+                let t_p = dur_s(t_prompt.elapsed());
+                stats.prompt_tokens = idx;
+                stats.prompt_time_s = t_p;
+                stats.ttft_ms = t_p * 1000.0;
+                stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+                stats.peak_ram_bytes = get_process_ram_bytes().1;
+                return Ok((Vec::new(), reused, stats));
+            }
         }
         let t_p = dur_s(t_prompt.elapsed());
         stats.prompt_tokens = delta_tokens.len();

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::{LlmModel, ModelArch};
 use crate::nemochonk::NemoChonkModel;
@@ -82,25 +82,27 @@ impl ServeEngine {
         self.tokenizer().arch.as_str()
     }
 
-    /// Run generation with prefix cache reuse and early-abort callback.
+    /// Run generation with prefix cache reuse, prefill progress/abort, and decode early-abort.
     /// Returns `(generated_tokens, reused_prefix_tokens, stats)`.
-    pub fn generate_incremental<F>(
+    pub fn generate_incremental<P, F>(
         &mut self,
         prompt_tokens: &[u32],
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        mut on_prefill: P,
         on_token: F,
     ) -> Result<(Vec<u32>, usize, RunStats), String>
     where
+        P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(u32, &Tokenizer) -> bool,
     {
         match self {
             ServeEngine::NemoChonk(m) => {
-                m.generate_incremental(prompt_tokens, max_new_tokens, sampler, spec_mode, on_token)
+                m.generate_incremental(prompt_tokens, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
             }
             ServeEngine::Qwen4(m) => {
-                m.generate_incremental(prompt_tokens, max_new_tokens, sampler, spec_mode, on_token)
+                m.generate_incremental(prompt_tokens, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
             }
             ServeEngine::Generic { model, draft, committed_tokens } => {
                 if prompt_tokens.is_empty() {
@@ -162,6 +164,7 @@ impl ServeEngine {
                     max_new_tokens,
                     sampler,
                     spec_mode,
+                    |done, total| on_prefill(done, total, reused),
                     on_token,
                 )?;
                 let committed_len = model.kv.pos.min(history.len());
@@ -684,6 +687,14 @@ impl ReasoningSplitter {
         }
     }
 
+    pub fn phase_label(&self) -> &'static str {
+        match self.state {
+            ThinkState::InThink(_) => "thinking",
+            ThinkState::Start => "starting",
+            ThinkState::Disabled | ThinkState::Content => "content",
+        }
+    }
+
     pub fn finish(&mut self) -> (String, String) {
         if self.buf.is_empty() {
             return (String::new(), String::new());
@@ -1008,6 +1019,126 @@ fn prompt_opens_think_tag(formatted_prompt: &str) -> Option<&'static str> {
     }
 }
 
+struct PrefillProgress {
+    t_start: Instant,
+    last_log: Instant,
+    last_keepalive: Instant,
+    sse_stream: Option<TcpStream>,
+    aborted: bool,
+}
+
+impl PrefillProgress {
+    fn new(sse_stream: Option<TcpStream>) -> Self {
+        let now = Instant::now();
+        Self {
+            t_start: now,
+            last_log: now,
+            last_keepalive: now,
+            sse_stream,
+            aborted: false,
+        }
+    }
+
+    /// Returns `false` if SSE keep-alive write failed (client disconnected during prefill).
+    fn on_chunk(&mut self, eval_done: usize, eval_total: usize, reused: usize) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.t_start).as_secs_f64().max(1e-6);
+        if eval_done >= eval_total {
+            let tps = eval_total as f64 / dt;
+            eprintln!(
+                "[serve]    prefill done: {} tok (reused: {}, eval: {}) in {:.2}s ({:.1} T/s) -> decoding...",
+                reused + eval_total,
+                reused,
+                eval_total,
+                dt,
+                tps,
+            );
+            return true;
+        }
+        if now.duration_since(self.last_log) >= Duration::from_millis(1500) {
+            self.last_log = now;
+            let pct = 100.0 * (eval_done as f64) / (eval_total.max(1) as f64);
+            let tps = eval_done as f64 / dt;
+            let rem_s = (eval_total.saturating_sub(eval_done) as f64) / tps.max(1e-6);
+            if reused > 0 {
+                eprintln!(
+                    "[serve]    prefill {eval_done}/{eval_total} tok ({pct:.1}%, +{reused} cached) | {tps:.1} T/s | elapsed {dt:.1}s | ETA {rem_s:.0}s"
+                );
+            } else {
+                eprintln!(
+                    "[serve]    prefill {eval_done}/{eval_total} tok ({pct:.1}%) | {tps:.1} T/s | elapsed {dt:.1}s | ETA {rem_s:.0}s"
+                );
+            }
+        }
+        if now.duration_since(self.last_keepalive) >= Duration::from_secs(5) {
+            self.last_keepalive = now;
+            if let Some(ref mut s) = self.sse_stream {
+                let comment = format!(": prefill {eval_done}/{eval_total}\n\n");
+                if s.write_all(comment.as_bytes()).is_err() || s.flush().is_err() {
+                    self.aborted = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct DecodeProgress {
+    t_first_tok: Option<Instant>,
+    last_log: Instant,
+    toks: usize,
+    max_tokens: usize,
+}
+
+impl DecodeProgress {
+    fn new(max_tokens: usize) -> Self {
+        Self {
+            t_first_tok: None,
+            last_log: Instant::now(),
+            toks: 0,
+            max_tokens,
+        }
+    }
+
+    fn on_token(&mut self, phase: &str) {
+        let now = Instant::now();
+        self.toks += 1;
+        if self.t_first_tok.is_none() {
+            self.t_first_tok = Some(now);
+            self.last_log = now;
+            return;
+        }
+        if now.duration_since(self.last_log) >= Duration::from_millis(1500) {
+            self.last_log = now;
+            let dt = now.duration_since(self.t_first_tok.unwrap()).as_secs_f64().max(1e-6);
+            let tps = self.toks.saturating_sub(1) as f64 / dt;
+            eprintln!(
+                "[serve]    decode {}/{} tok | {tps:.2} T/s | phase={phase} | elapsed {dt:.1}s",
+                self.toks, self.max_tokens
+            );
+        }
+    }
+}
+
+fn log_request_start(
+    endpoint: &str,
+    is_stream: bool,
+    prompt_toks: usize,
+    max_new: usize,
+    sc: &SamplerConfig,
+) {
+    let top_k_str = if sc.top_k == usize::MAX {
+        "off".to_string()
+    } else {
+        sc.top_k.to_string()
+    };
+    eprintln!(
+        "[serve] -> {endpoint} | stream={is_stream} | prompt={prompt_toks} tok | max_tokens={max_new} | temp={:.2} top_p={:.2} top_k={top_k_str} rep_pen={:.2}",
+        sc.temperature, sc.top_p, sc.repeat_penalty,
+    );
+}
+
 fn log_request_stats(
     endpoint: &str,
     prompt_total: usize,
@@ -1020,7 +1151,7 @@ fn log_request_stats(
     let tot_exp = stats.tier0_vram_hits + stats.tier1_ram_hits + stats.tier2_nvme_misses;
     if tot_exp > 0 {
         eprintln!(
-            "[serve] {endpoint} | prompt: {prompt_total} tok (reused: {reused}, eval: {evaluated}, TTFT: {:.0} ms) | gen: {gen_tokens} tok ({:.2} T/s, finish={finish_reason}) | VRAM {:.1}% / RAM {:.1}% / NVMe {:.1}%",
+            "[serve] <- {endpoint} | prompt: {prompt_total} tok (reused: {reused}, eval: {evaluated}, TTFT: {:.0} ms) | gen: {gen_tokens} tok ({:.2} T/s, finish={finish_reason}) | VRAM {:.1}% / RAM {:.1}% / NVMe {:.1}%",
             stats.ttft_ms,
             stats.decode_tps(),
             stats.vram_hit_rate(),
@@ -1029,7 +1160,7 @@ fn log_request_stats(
         );
     } else {
         eprintln!(
-            "[serve] {endpoint} | prompt: {prompt_total} tok (reused: {reused}, eval: {evaluated}, TTFT: {:.0} ms) | gen: {gen_tokens} tok ({:.2} T/s, finish={finish_reason})",
+            "[serve] <- {endpoint} | prompt: {prompt_total} tok (reused: {reused}, eval: {evaluated}, TTFT: {:.0} ms) | gen: {gen_tokens} tok ({:.2} T/s, finish={finish_reason})",
             stats.ttft_ms,
             stats.decode_tps(),
         );
@@ -1103,6 +1234,8 @@ fn handle_chat_completions(
     let max_new = req_max_tokens.min(max_ctx.saturating_sub(prompt_tokens.len() + 1)).max(1);
     let opens_think = prompt_opens_think_tag(&formatted);
 
+    log_request_start("POST /v1/chat/completions", is_stream, prompt_tokens.len(), max_new, &sampler_cfg);
+
     let mut sampler = Sampler::new(sampler_cfg);
     let mut utf8 = Utf8Streamer::new();
     let mut stop_filter = StopFilter::new(stop_seqs);
@@ -1123,6 +1256,8 @@ fn handle_chat_completions(
             return;
         }
 
+        let mut prefill_prog = PrefillProgress::new(stream.try_clone().ok());
+        let mut decode_prog = DecodeProgress::new(max_new);
         let mut client_disconnected = false;
         let mut hit_eos = false;
 
@@ -1131,6 +1266,7 @@ fn handle_chat_completions(
             max_new,
             &mut sampler,
             cfg.spec_mode,
+            |done, total, reused| prefill_prog.on_chunk(done, total, reused),
             |tok, tkr| {
                 if tkr.is_stop(tok) {
                     hit_eos = true;
@@ -1138,20 +1274,25 @@ fn handle_chat_completions(
                 }
                 let raw = tkr.decode_token_bytes(tok);
                 let text = utf8.push_bytes(&raw);
-                if text.is_empty() {
-                    return true;
-                }
-                let (safe, stopped) = stop_filter.push(&text);
-                if !safe.is_empty() {
-                    let (r_delta, c_delta) = splitter.push(&safe);
-                    if !emit_chat_sse_deltas(stream, &req_id, created, &cfg.model_id, &r_delta, &c_delta) {
-                        client_disconnected = true;
-                        return false;
+                let mut stopped = false;
+                if !text.is_empty() {
+                    let (safe, hit) = stop_filter.push(&text);
+                    stopped = hit;
+                    if !safe.is_empty() {
+                        let (r_delta, c_delta) = splitter.push(&safe);
+                        if !emit_chat_sse_deltas(stream, &req_id, created, &cfg.model_id, &r_delta, &c_delta) {
+                            client_disconnected = true;
+                            return false;
+                        }
                     }
                 }
+                decode_prog.on_token(splitter.phase_label());
                 !stopped
             },
         );
+        if prefill_prog.aborted {
+            client_disconnected = true;
+        }
 
         match res {
             Ok((gen_toks, reused, stats)) => {
@@ -1210,6 +1351,8 @@ fn handle_chat_completions(
             }
         }
     } else {
+        let mut prefill_prog = PrefillProgress::new(None);
+        let mut decode_prog = DecodeProgress::new(max_new);
         let mut full_reasoning = String::new();
         let mut full_content = String::new();
         let mut hit_eos = false;
@@ -1219,6 +1362,7 @@ fn handle_chat_completions(
             max_new,
             &mut sampler,
             cfg.spec_mode,
+            |done, total, reused| prefill_prog.on_chunk(done, total, reused),
             |tok, tkr| {
                 if tkr.is_stop(tok) {
                     hit_eos = true;
@@ -1226,15 +1370,17 @@ fn handle_chat_completions(
                 }
                 let raw = tkr.decode_token_bytes(tok);
                 let text = utf8.push_bytes(&raw);
-                if text.is_empty() {
-                    return true;
+                let mut stopped = false;
+                if !text.is_empty() {
+                    let (safe, hit) = stop_filter.push(&text);
+                    stopped = hit;
+                    if !safe.is_empty() {
+                        let (r_d, c_d) = splitter.push(&safe);
+                        full_reasoning.push_str(&r_d);
+                        full_content.push_str(&c_d);
+                    }
                 }
-                let (safe, stopped) = stop_filter.push(&text);
-                if !safe.is_empty() {
-                    let (r_d, c_d) = splitter.push(&safe);
-                    full_reasoning.push_str(&r_d);
-                    full_content.push_str(&c_d);
-                }
+                decode_prog.on_token(splitter.phase_label());
                 !stopped
             },
         );
@@ -1381,6 +1527,8 @@ fn handle_completions(
     }
     let max_new = req_max_tokens.min(max_ctx.saturating_sub(prompt_tokens.len() + 1)).max(1);
 
+    log_request_start("POST /v1/completions", is_stream, prompt_tokens.len(), max_new, &sampler_cfg);
+
     let mut sampler = Sampler::new(sampler_cfg);
     let mut utf8 = Utf8Streamer::new();
     let mut stop_filter = StopFilter::new(stop_seqs);
@@ -1389,6 +1537,8 @@ fn handle_completions(
         if write_sse_headers(stream).is_err() {
             return;
         }
+        let mut prefill_prog = PrefillProgress::new(stream.try_clone().ok());
+        let mut decode_prog = DecodeProgress::new(max_new);
         let mut client_disconnected = false;
         let mut hit_eos = false;
 
@@ -1397,6 +1547,7 @@ fn handle_completions(
             max_new,
             &mut sampler,
             cfg.spec_mode,
+            |done, total, reused| prefill_prog.on_chunk(done, total, reused),
             |tok, tkr| {
                 if tkr.is_stop(tok) {
                     hit_eos = true;
@@ -1404,26 +1555,31 @@ fn handle_completions(
                 }
                 let raw = tkr.decode_token_bytes(tok);
                 let text = utf8.push_bytes(&raw);
-                if text.is_empty() {
-                    return true;
-                }
-                let (safe, stopped) = stop_filter.push(&text);
-                if !safe.is_empty() {
-                    let chunk = format!(
-                        "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}",
-                        json_quote(&req_id),
-                        created,
-                        json_quote(&cfg.model_id),
-                        json_quote(&safe),
-                    );
-                    if write_sse_data(stream, &chunk).is_err() {
-                        client_disconnected = true;
-                        return false;
+                let mut stopped = false;
+                if !text.is_empty() {
+                    let (safe, hit) = stop_filter.push(&text);
+                    stopped = hit;
+                    if !safe.is_empty() {
+                        let chunk = format!(
+                            "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}",
+                            json_quote(&req_id),
+                            created,
+                            json_quote(&cfg.model_id),
+                            json_quote(&safe),
+                        );
+                        if write_sse_data(stream, &chunk).is_err() {
+                            client_disconnected = true;
+                            return false;
+                        }
                     }
                 }
+                decode_prog.on_token("text");
                 !stopped
             },
         );
+        if prefill_prog.aborted {
+            client_disconnected = true;
+        }
 
         match res {
             Ok((gen_toks, reused, stats)) => {
@@ -1483,6 +1639,8 @@ fn handle_completions(
             }
         }
     } else {
+        let mut prefill_prog = PrefillProgress::new(None);
+        let mut decode_prog = DecodeProgress::new(max_new);
         let mut full_text = String::new();
         let mut hit_eos = false;
 
@@ -1491,6 +1649,7 @@ fn handle_completions(
             max_new,
             &mut sampler,
             cfg.spec_mode,
+            |done, total, reused| prefill_prog.on_chunk(done, total, reused),
             |tok, tkr| {
                 if tkr.is_stop(tok) {
                     hit_eos = true;
@@ -1498,11 +1657,13 @@ fn handle_completions(
                 }
                 let raw = tkr.decode_token_bytes(tok);
                 let text = utf8.push_bytes(&raw);
-                if text.is_empty() {
-                    return true;
+                let mut stopped = false;
+                if !text.is_empty() {
+                    let (safe, hit) = stop_filter.push(&text);
+                    stopped = hit;
+                    full_text.push_str(&safe);
                 }
-                let (safe, stopped) = stop_filter.push(&text);
-                full_text.push_str(&safe);
+                decode_prog.on_token("text");
                 !stopped
             },
         );

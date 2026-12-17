@@ -93,6 +93,7 @@ pub fn generate_incremental(
         max_new_tokens,
         sampler,
         spec_mode,
+        |_, _| true,
         |tok, tkr| {
             on_token(tok, tkr);
             true
@@ -100,7 +101,7 @@ pub fn generate_incremental(
     )
 }
 
-/// Abortable incremental generation loop for `LlmModel`: stops immediately when `on_token` returns `false`.
+/// Abortable incremental generation loop for `LlmModel`: stops immediately when `on_prefill` or `on_token` returns `false`.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_incremental_abortable(
     target: &mut LlmModel,
@@ -111,6 +112,7 @@ pub fn generate_incremental_abortable(
     max_new_tokens: usize,
     sampler: &mut Sampler,
     spec_mode: SpecMode,
+    mut on_prefill: impl FnMut(usize, usize) -> bool,
     mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut stats = RunStats::default();
@@ -154,6 +156,15 @@ pub fn generate_incremental_abortable(
             };
         }
         idx = end;
+        if !on_prefill(idx, prompt_tokens.len()) {
+            history.extend_from_slice(&prompt_tokens[..idx]);
+            let prompt_dt = dur_s(t_prompt.elapsed());
+            stats.prompt_tokens = idx;
+            stats.prompt_time_s = prompt_dt;
+            stats.ttft_ms = prompt_dt * 1000.0;
+            target.update_peak_mem(&mut stats);
+            return Ok((Vec::new(), stats));
+        }
     }
 
     // Prefill draft model if provided (auto-align thinking draft with non-thinking target!)

@@ -2459,6 +2459,7 @@ impl NemoChonkModel {
             max_new_tokens,
             sampler,
             spec_mode,
+            |_, _, _| true,
             |tok, tkr| {
                 on_token(tok, tkr);
                 true
@@ -2472,18 +2473,22 @@ impl NemoChonkModel {
     /// - Reuses cached KV/DSA/GDP states whenever `prompt_tokens` strictly extends `self.tok_history`
     ///   (evaluates only the newly appended suffix tokens!). Otherwise resets caches cleanly while
     ///   keeping Tier 0/1 hot-expert caches warm.
-    /// - Stops immediately when `on_token(tok, &self.tokenizer)` returns `false` (e.g., stop-string
-    ///   match or HTTP client disconnect).
+    /// - Calls `on_prefill(eval_done, eval_total, reused)` after each prefill chunk; returning
+    ///   `false` aborts prefill immediately (preserving already-committed prefix tokens!).
+    /// - Stops decode immediately when `on_token(tok, &self.tokenizer)` returns `false` (e.g.,
+    ///   stop-string match or HTTP client disconnect).
     /// - Returns `(generated_tokens, reused_prefix_tokens, stats)`.
-    pub fn generate_incremental<F>(
+    pub fn generate_incremental<P, F>(
         &mut self,
         prompt_tokens: &[u32],
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        mut on_prefill: P,
         mut on_token: F,
     ) -> Result<(Vec<u32>, usize, RunStats), String>
     where
+        P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(u32, &Tokenizer) -> bool,
     {
         if prompt_tokens.is_empty() {
@@ -2555,6 +2560,15 @@ impl NemoChonkModel {
                 };
             }
             idx = end;
+            if !on_prefill(idx, delta_tokens.len(), reused) {
+                let t_p = dur_s(t_prompt.elapsed());
+                stats.prompt_tokens = idx;
+                stats.prompt_time_s = t_p;
+                stats.ttft_ms = t_p * 1000.0;
+                stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+                stats.peak_ram_bytes = get_process_ram_bytes().1;
+                return Ok((Vec::new(), reused, stats));
+            }
         }
         let t_p = dur_s(t_prompt.elapsed());
         stats.prompt_tokens = delta_tokens.len();
