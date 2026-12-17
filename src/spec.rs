@@ -75,7 +75,7 @@ pub fn generate(
 #[allow(clippy::too_many_arguments)]
 pub fn generate_incremental(
     target: &mut LlmModel,
-    mut draft: Option<&mut LlmModel>,
+    draft: Option<&mut LlmModel>,
     prompt_tokens: &[u32],
     history: &mut Vec<u32>,
     reset_kv: bool,
@@ -83,6 +83,35 @@ pub fn generate_incremental(
     sampler: &mut Sampler,
     spec_mode: SpecMode,
     mut on_token: impl FnMut(u32, &Tokenizer),
+) -> Result<(Vec<u32>, RunStats), String> {
+    generate_incremental_abortable(
+        target,
+        draft,
+        prompt_tokens,
+        history,
+        reset_kv,
+        max_new_tokens,
+        sampler,
+        spec_mode,
+        |tok, tkr| {
+            on_token(tok, tkr);
+            true
+        },
+    )
+}
+
+/// Abortable incremental generation loop for `LlmModel`: stops immediately when `on_token` returns `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_incremental_abortable(
+    target: &mut LlmModel,
+    mut draft: Option<&mut LlmModel>,
+    prompt_tokens: &[u32],
+    history: &mut Vec<u32>,
+    reset_kv: bool,
+    max_new_tokens: usize,
+    sampler: &mut Sampler,
+    spec_mode: SpecMode,
+    mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut stats = RunStats::default();
     if prompt_tokens.is_empty() {
@@ -95,6 +124,13 @@ pub fn generate_incremental(
             d.reset_cache()?;
         }
         history.clear();
+    }
+    if target.kv.pos + prompt_tokens.len() >= target.kv.max_seq {
+        return Err(format!(
+            "Prompt length ({} tokens) exceeds context limit ({})",
+            target.kv.pos + prompt_tokens.len(),
+            target.kv.max_seq
+        ));
     }
 
     // 1. Prompt Prefill (batched in chunks up to max_batch)
@@ -155,8 +191,8 @@ pub fn generate_incremental(
     // Emit first generated token from prompt eval
     history.push(first_tok);
     generated.push(first_tok);
-    on_token(first_tok, &target.tokenizer);
-    if target.tokenizer.is_stop(first_tok) || generated.len() >= max_new_tokens {
+    let keep_going = on_token(first_tok, &target.tokenizer);
+    if !keep_going || target.tokenizer.is_stop(first_tok) || generated.len() >= max_new_tokens {
         target.update_peak_mem(&mut stats);
         return Ok((generated, stats));
     }
@@ -187,7 +223,6 @@ pub fn generate_incremental(
                     let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
                     let mut props = Vec::with_capacity(cap);
                     let mut d_stats = RunStats::default();
-                    // Keep draft KV cache 100% synchronized with target KV cache (accounting for draft_kv_offset)!
                     let target_sync_pos = target.kv.pos + draft_kv_offset;
                     if d.kv.pos > target_sync_pos {
                         d.rollback_kv(target_sync_pos);
@@ -240,13 +275,11 @@ pub fn generate_incremental(
                 steady_start_toks = stats.decode_tokens;
                 first5_recorded = true;
             }
-            on_token(next_tok, &target.tokenizer);
-            if target.tokenizer.is_stop(next_tok) {
+            let cont = on_token(next_tok, &target.tokenizer);
+            if !cont || target.tokenizer.is_stop(next_tok) {
                 break;
             }
         } else {
-            // Batched Speculative Verification Step:
-            // Feed `[cur_tok, proposed[0], ..., proposed[m-1]]` in ONE batched forward pass!
             let m = proposed.len();
             let kv_before = target.kv.pos;
             let conv_snap = if target.cfg.arch == crate::model::ModelArch::Lfm2Moe {
@@ -265,8 +298,6 @@ pub fn generate_incremental(
             stats.spec_steps += 1;
             stats.spec_drafted += m as u64;
 
-            // Lossless greedy / deterministic verification across all m+1 rows
-            // (Uses 20-byte GPU argmax fast path when greedy_fast == true -> ZERO 3 MB logit D2H!)
             let mut accepted = 0usize;
             let mut final_next: Option<u32> = None;
             let mut stopped = false;
@@ -283,13 +314,12 @@ pub fn generate_incremental(
                     history.push(target_tok);
                     generated.push(target_tok);
                     stats.decode_tokens += 1;
-                    on_token(target_tok, &target.tokenizer);
-                    if target.tokenizer.is_stop(target_tok) || generated.len() >= max_new_tokens {
+                    let cont = on_token(target_tok, &target.tokenizer);
+                    if !cont || target.tokenizer.is_stop(target_tok) || generated.len() >= max_new_tokens {
                         stopped = true;
                         break;
                     }
                 } else {
-                    // Mismatch at position i: accept target's correction token and discard remaining draft!
                     final_next = Some(target_tok);
                     break;
                 }
@@ -300,25 +330,18 @@ pub fn generate_incremental(
             if !stopped {
                 let bonus_tok = if let Some(corr) = final_next {
                     corr
+                } else if greedy_fast {
+                    target.argmax_row(m)
                 } else {
-                    // All `m` draft tokens accepted! Sample free bonus (m+1)-th token from row `m`!
-                    if greedy_fast {
-                        target.argmax_row(m)
-                    } else {
-                        let logits = target.logits_row_mut(m);
-                        sampler.sample(logits, history)
-                    }
+                    let logits = target.logits_row_mut(m);
+                    sampler.sample(logits, history)
                 };
 
-                // Roll back KV cache to exact accepted length: `kv_before + accepted + 1`
-                // (Notice `cur_tok` was at `kv_before`, `proposed[0..accepted]` were at `kv_before+1..kv_before+accepted`)
                 target.rollback_kv(kv_before + accepted + 1);
 
-                // If LFM2 shortconv had a partial rejection, cleanly replay accepted tokens from conv snapshot
                 if let Some(snap) = conv_snap {
                     if accepted < m {
                         target.restore_conv_states(&snap)?;
-                        // Re-sync conv state for accepted prefix on next turn via lightweight step
                         let mut dummy = RunStats::default();
                         target.rollback_kv(kv_before);
                         let _ = target.forward_tokens(&batch_in[..accepted + 1], false, true, &mut dummy)?;
@@ -336,8 +359,8 @@ pub fn generate_incremental(
                     first5_recorded = true;
                 }
                 cur_tok = bonus_tok;
-                on_token(bonus_tok, &target.tokenizer);
-                if target.tokenizer.is_stop(bonus_tok) {
+                let cont = on_token(bonus_tok, &target.tokenizer);
+                if !cont || target.tokenizer.is_stop(bonus_tok) {
                     break;
                 }
             } else {

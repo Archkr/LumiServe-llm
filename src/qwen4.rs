@@ -2927,12 +2927,55 @@ impl Qwen4Model {
         spec_mode: SpecMode,
         mut on_token: impl FnMut(u32, &Tokenizer),
     ) -> Result<(Vec<u32>, RunStats), String> {
+        self.reset_cache()?;
+        let (toks, _reused, stats) = self.generate_incremental(
+            prompt_tokens,
+            max_new_tokens,
+            sampler,
+            spec_mode,
+            |tok, tkr| {
+                on_token(tok, tkr);
+                true
+            },
+        )?;
+        Ok((toks, stats))
+    }
+
+    /// Incremental generation with exact prefix KV/GDN cache reuse and early-abort support.
+    pub fn generate_incremental(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
+        mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
+    ) -> Result<(Vec<u32>, usize, RunStats), String> {
         let mut stats = RunStats::default();
         if prompt_tokens.is_empty() {
             return Err("Prompt tokenized to 0 tokens".into());
         }
-        self.reset_cache()?;
+        if prompt_tokens.len() >= self.max_seq {
+            return Err(format!(
+                "Prompt length ({} tokens) exceeds context limit ({})",
+                prompt_tokens.len(),
+                self.max_seq
+            ));
+        }
+
+        let reused = if !self.tok_history.is_empty()
+            && self.kv_pos == self.tok_history.len()
+            && prompt_tokens.len() > self.tok_history.len()
+            && prompt_tokens.starts_with(&self.tok_history)
+        {
+            self.tok_history.len()
+        } else {
+            self.reset_cache()?;
+            0
+        };
+        let delta_tokens = &prompt_tokens[reused..];
+
         let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        history.extend_from_slice(prompt_tokens);
         let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
         let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some();
         let use_dflash = matches!(spec_mode, SpecMode::DFlash2 { .. }) && self.dflash.is_some();
@@ -2943,19 +2986,18 @@ impl Qwen4Model {
         let hc_dim_bytes = self.cfg.hc_mult * self.cfg.dim * 4;
         let mut first_tok: u32 = 0;
         let mut idx = 0usize;
-        while idx < prompt_tokens.len() {
-            let end = (idx + max_b).min(prompt_tokens.len());
-            let chunk = &prompt_tokens[idx..end];
-            let is_last = end == prompt_tokens.len();
+        while idx < delta_tokens.len() {
+            let end = (idx + max_b).min(delta_tokens.len());
+            let chunk = &delta_tokens[idx..end];
+            let is_last = end == delta_tokens.len();
             let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, &mut stats)?;
             if use_dflash {
                 if let Some(ref mut df) = self.dflash {
-                    df.inject_target_features(idx, chunk.len())?;
+                    df.inject_target_features(reused + idx, chunk.len())?;
                 }
             }
             if use_mtp {
-                // MTP catch-up: pair tok[k] at pos idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
-                // Build shifted h buffer in `scratch.hc_gate [chunk.len(), 8192]` (unused outside HC mix!)
+                // MTP catch-up: pair tok[k] at pos reused+idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
                 let stream = self.cuda.compute_stream;
                 self.cuda.d2d_async(self.scratch.hc_gate.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
                 if chunk.len() > 1 {
@@ -2966,7 +3008,6 @@ impl Qwen4Model {
                         stream,
                     )?;
                 }
-                // Stash last h_nextn of this chunk into pending_h for next chunk / first draft!
                 self.cuda.d2d_async(
                     self.scratch.pending_h.ptr,
                     self.scratch.h_nextn.ptr + ((chunk.len() - 1) * hc_dim_bytes) as u64,
@@ -2974,10 +3015,9 @@ impl Qwen4Model {
                     stream,
                 )?;
                 self.cuda.sync_stream(stream)?;
-                // Copy shifted h into scratch.res_hc so hc_gate isn't clobbered during MTP HC mix!
                 self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.hc_gate.ptr, chunk.len() * hc_dim_bytes, stream)?;
                 self.cuda.sync_stream(stream)?;
-                let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, idx, false, &mut stats, false)?;
+                let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, reused + idx, false, &mut stats, false)?;
             }
             if is_last {
                 first_tok = if let Some(t) = gpu_arg {
@@ -2990,20 +3030,25 @@ impl Qwen4Model {
             idx = end;
         }
         let t_p = dur_s(t_prompt.elapsed());
-        stats.prompt_tokens = prompt_tokens.len();
+        stats.prompt_tokens = delta_tokens.len();
         stats.prompt_time_s = t_p;
         stats.ttft_ms = t_p * 1000.0;
 
-        history.extend_from_slice(prompt_tokens);
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
+        if max_new_tokens == 0 {
+            stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+            stats.peak_ram_bytes = get_process_ram_bytes().1;
+            return Ok((generated, reused, stats));
+        }
+
         let mut cur_tok = first_tok;
         generated.push(cur_tok);
         history.push(cur_tok);
-        on_token(cur_tok, &self.tokenizer);
-        if self.tokenizer.is_stop(cur_tok) || generated.len() >= max_new_tokens {
+        let keep_going = on_token(cur_tok, &self.tokenizer);
+        if !keep_going || self.tokenizer.is_stop(cur_tok) || generated.len() >= max_new_tokens {
             stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
             stats.peak_ram_bytes = get_process_ram_bytes().1;
-            return Ok((generated, stats));
+            return Ok((generated, reused, stats));
         }
 
         // 2. Decode Loop
@@ -3022,8 +3067,6 @@ impl Qwen4Model {
             if max_k >= 1 {
                 match spec_mode {
                     SpecMode::DFlash2 { k } if use_dflash => {
-                        // Keep draft block size fixed (`k_fixed`) so DFlash2's CUDA Graph is captured ONCE (0 tail recapture!),
-                        // then trim drafted tokens to `max_k` (or keep full `k_fixed` when ctx allows so verify graph is reused!).
                         let k_ctx = avail_ctx.saturating_sub(1).min(self.scratch.max_batch - 1).min(7);
                         let k_fixed = k.min(k_ctx);
                         let t_dr = Instant::now();
@@ -3061,7 +3104,6 @@ impl Qwen4Model {
                         let t_dr = Instant::now();
                         let pos0 = self.kv_pos;
                         let stream = self.cuda.compute_stream;
-                        // Step 0: (cur_tok, pending_h) at pos0 -> predicts draft_0 & outputs mtp_res_hc[0]
                         let mut tok_in = cur_tok;
                         self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
                         let p_min_env: Option<f32> = std::env::var("FERROUS_MTP_PMIN").ok().and_then(|s| s.parse().ok());
@@ -3091,7 +3133,6 @@ impl Qwen4Model {
             }
 
             if drafted.is_empty() {
-                // Standard B=1 decode step
                 let pos0 = self.kv_pos;
                 let (gpu_arg, _) = self.forward_tokens(&[cur_tok], true, greedy_fast, true, &mut stats)?;
                 if use_dflash {
@@ -3117,7 +3158,7 @@ impl Qwen4Model {
                 }
                 generated.push(next_tok);
                 history.push(next_tok);
-                on_token(next_tok, &self.tokenizer);
+                let cont = on_token(next_tok, &self.tokenizer);
                 cur_tok = next_tok;
                 if !first5_done && (generated.len() - 1) >= 5 {
                     first5_done = true;
@@ -3125,11 +3166,10 @@ impl Qwen4Model {
                     stats.first5_tokens = generated.len() - 1;
                     stats.first5_time_s = first5_elapsed;
                 }
-                if self.tokenizer.is_stop(cur_tok) {
+                if !cont || self.tokenizer.is_stop(cur_tok) {
                     break;
                 }
             } else {
-                // Speculative verification: feed [cur_tok, drafted...] with commit=false, then zero-copy commit!
                 let pos0 = self.kv_pos;
                 let mut verify_in = Vec::with_capacity(1 + drafted.len());
                 verify_in.push(cur_tok);
@@ -3158,8 +3198,8 @@ impl Qwen4Model {
                         generated.push(tgt_tok);
                         history.push(tgt_tok);
                         committed_slice.push(dtok);
-                        on_token(tgt_tok, &self.tokenizer);
-                        if self.tokenizer.is_stop(tgt_tok) || generated.len() >= max_new_tokens {
+                        let cont = on_token(tgt_tok, &self.tokenizer);
+                        if !cont || self.tokenizer.is_stop(tgt_tok) || generated.len() >= max_new_tokens {
                             final_tok = tgt_tok;
                             hit_stop = true;
                             break;
@@ -3167,9 +3207,9 @@ impl Qwen4Model {
                     } else {
                         generated.push(tgt_tok);
                         history.push(tgt_tok);
-                        on_token(tgt_tok, &self.tokenizer);
+                        let cont = on_token(tgt_tok, &self.tokenizer);
                         final_tok = tgt_tok;
-                        if self.tokenizer.is_stop(tgt_tok) || generated.len() >= max_new_tokens {
+                        if !cont || self.tokenizer.is_stop(tgt_tok) || generated.len() >= max_new_tokens {
                             hit_stop = true;
                         }
                         break;
@@ -3184,14 +3224,13 @@ impl Qwen4Model {
                     };
                     generated.push(bonus);
                     history.push(bonus);
-                    on_token(bonus, &self.tokenizer);
+                    let cont = on_token(bonus, &self.tokenizer);
                     final_tok = bonus;
-                    if self.tokenizer.is_stop(bonus) {
+                    if !cont || self.tokenizer.is_stop(bonus) {
                         hit_stop = true;
                     }
                 }
 
-                // Zero-copy commit exact `1 + accepted` tokens into GDN + Conv + PLE + KV!
                 self.commit_speculative(&committed_slice)?;
 
                 if use_dflash {
@@ -3202,11 +3241,9 @@ impl Qwen4Model {
                     stats.t_spec_draft_s += dur_s(t_inj.elapsed());
                 }
 
-                // Sync MTP KV cache + pending_h = h_nextn[accepted]
                 if use_mtp {
                     let t_sync = Instant::now();
                     let stream = self.cuda.compute_stream;
-                    // Stash next pending_h = h_nextn[accepted] BEFORE running MTP catchup!
                     self.cuda.d2d_async(
                         self.scratch.pending_h.ptr,
                         self.scratch.h_nextn.ptr + (accepted * hc_dim_bytes) as u64,
@@ -3214,7 +3251,6 @@ impl Qwen4Model {
                         stream,
                     )?;
                     if accepted > 0 {
-                        // Catch up MTP KV for accepted draft tokens at pos0+1 .. pos0+accepted using TRUE h_nextn[0..accepted]!
                         self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.h_nextn.ptr, accepted * hc_dim_bytes, stream)?;
                         let _ = self.forward_mtp_tokens(&drafted[..accepted], self.scratch.res_hc.ptr, pos0 + 1, false, &mut stats, true)?;
                     } else if let Some(ref mut m) = self.mtp {
@@ -3249,7 +3285,7 @@ impl Qwen4Model {
         }
         stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
         stats.peak_ram_bytes = get_process_ram_bytes().1;
-        Ok((generated, stats))
+        Ok((generated, reused, stats))
     }
 }
 

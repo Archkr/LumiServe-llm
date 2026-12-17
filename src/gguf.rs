@@ -216,10 +216,12 @@ pub struct TensorInfo {
     pub rel_offset: u64,      // offset from tensor_data_offset
     pub file_offset: u64,     // absolute byte offset in file
     pub nbytes: usize,
+    pub shard_idx: u16,       // 0 for primary file, 1..N-1 for split GGUF shards
 }
 
 pub struct GgufFile {
     pub path: PathBuf,
+    pub shard_paths: Vec<PathBuf>,
     pub mmap: MmapFile,
     pub version: u32,
     pub alignment: usize,
@@ -438,12 +440,15 @@ impl GgufFile {
                     rel_offset,
                     file_offset,
                     nbytes,
+                    shard_idx: 0,
                 },
             );
         }
 
+        let shard_paths = vec![path_buf.clone()];
         Ok(Self {
             path: path_buf,
+            shard_paths,
             mmap,
             version,
             alignment,
@@ -452,6 +457,58 @@ impl GgufFile {
             tensors,
             tensor_list,
         })
+    }
+
+    /// Open a GGUF file and, if it is shard 0 of a multi-split GGUF (`split.count > 1` or
+    /// `*-00001-of-0000N.gguf`), parse headers of all remaining shards `1..N` WITHOUT mmapping them.
+    /// Every tensor carries its owning `shard_idx` for zero-page-cache Direct I/O!
+    pub fn open_all_splits<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let mut g = Self::open(&path)?;
+        let split_count = g.get_u32("split.count").unwrap_or(1) as usize;
+        let split_no = g.get_u32("split.no").unwrap_or(0) as usize;
+        if split_count <= 1 {
+            return Ok(g);
+        }
+        if split_no != 0 {
+            return Err(format!(
+                "Expected first split shard (split.no=0), got split.no={split_no} of {split_count}. Pass *-00001-of-{split_count:05}.gguf"
+            ));
+        }
+        let fname = g
+            .path
+            .file_name()
+            .ok_or_else(|| "Invalid GGUF path".to_string())?
+            .to_string_lossy()
+            .into_owned();
+        let needle = format!("-00001-of-{split_count:05}");
+        if !fname.contains(&needle) {
+            return Err(format!(
+                "Multi-split GGUF ({split_count} shards) filename '{fname}' does not contain '{needle}'"
+            ));
+        }
+        let parent = g.path.parent().unwrap_or_else(|| Path::new("."));
+        for s in 1..split_count {
+            let shard_name = fname.replace(&needle, &format!("-{:05}-of-{:05}", s + 1, split_count));
+            let shard_path = parent.join(&shard_name);
+            if !shard_path.exists() {
+                return Err(format!(
+                    "Missing GGUF split shard {}/{}: {}",
+                    s + 1,
+                    split_count,
+                    shard_path.display()
+                ));
+            }
+            let meta = GgufSplitMeta::open(&shard_path)?;
+            g.shard_paths.push(shard_path);
+            for (name, mut info) in meta.tensors {
+                info.shard_idx = s as u16;
+                if !g.tensors.contains_key(&name) {
+                    g.tensor_list.push(name.clone());
+                }
+                g.tensors.insert(name, info);
+            }
+        }
+        Ok(g)
     }
 
     pub fn arch(&self) -> &str {
@@ -484,6 +541,13 @@ impl GgufFile {
             GgufValue::ArrU64(v) => Some(v.iter().map(|&x| x as u32).collect()),
             _ => None,
         }
+    }
+
+    pub fn get_u32_or_arr(&self, key: &str, len: usize) -> Option<Vec<u32>> {
+        if let Some(arr) = self.get_u32_arr(key) {
+            return Some(arr);
+        }
+        self.get_u32(key).map(|v| vec![v; len])
     }
 
     pub fn get_u64_arr(&self, key: &str) -> Option<Vec<u64>> {
@@ -522,26 +586,92 @@ impl GgufFile {
     }
 }
 
-/// Lightweight header-only GGUF reader for huge external split files (e.g., 21.76 GB Qwen4 PLE Engram Split 2)
-/// Reads ONLY the first 64 KiB header without mmapping 21.76 GB into virtual/working-set memory!
+/// Lightweight header-only GGUF reader for external split files (e.g., 21.76 GB Qwen4 PLE Engram Split 2
+/// or multi-shard NemoChonk-95B GGUFs). Streams ONLY the GGUF header without mmapping gigabytes into VA/RAM!
 pub struct GgufSplitMeta {
     pub path: PathBuf,
     pub tensor_data_offset: u64,
     pub tensors: HashMap<String, TensorInfo>,
 }
 
+struct StreamCursor<R: std::io::Read> {
+    r: std::io::BufReader<R>,
+    pos: usize,
+}
+
+impl<R: std::io::Read> StreamCursor<R> {
+    fn new(inner: R) -> Self {
+        Self { r: std::io::BufReader::with_capacity(256 * 1024, inner), pos: 0 }
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        use std::io::Read;
+        self.r.read_exact(buf).map_err(|e| format!("Split GGUF read error at {}: {e}", self.pos))?;
+        self.pos += buf.len();
+        Ok(())
+    }
+    fn skip(&mut self, mut n: usize) -> Result<(), String> {
+        use std::io::Read;
+        let mut scratch = [0u8; 4096];
+        while n > 0 {
+            let k = n.min(scratch.len());
+            self.r.read_exact(&mut scratch[..k]).map_err(|e| format!("Split GGUF skip error at {}: {e}", self.pos))?;
+            self.pos += k;
+            n -= k;
+        }
+        Ok(())
+    }
+    fn u8(&mut self) -> Result<u8, String> { let mut b = [0u8; 1]; self.read_exact(&mut b)?; Ok(b[0]) }
+    fn u16(&mut self) -> Result<u16, String> { let mut b = [0u8; 2]; self.read_exact(&mut b)?; Ok(u16::from_le_bytes(b)) }
+    fn u32(&mut self) -> Result<u32, String> { let mut b = [0u8; 4]; self.read_exact(&mut b)?; Ok(u32::from_le_bytes(b)) }
+    fn u64(&mut self) -> Result<u64, String> { let mut b = [0u8; 8]; self.read_exact(&mut b)?; Ok(u64::from_le_bytes(b)) }
+    fn string(&mut self) -> Result<String, String> {
+        let len = self.u64()? as usize;
+        let mut buf = vec![0u8; len];
+        self.read_exact(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+    fn skip_or_read_alignment(&mut self, vtype: u32, is_align: bool) -> Result<Option<usize>, String> {
+        match vtype {
+            0 | 1 | 7 => { let v = self.u8()?; Ok(is_align.then_some(v as usize)) }
+            2 | 3 => { let v = self.u16()?; Ok(is_align.then_some(v as usize)) }
+            4 | 5 => { let v = self.u32()?; Ok(is_align.then_some(v as usize)) }
+            6 => { self.skip(4)?; Ok(None) }
+            8 => { let len = self.u64()? as usize; self.skip(len)?; Ok(None) }
+            10 | 11 => { let v = self.u64()?; Ok(is_align.then_some(v as usize)) }
+            12 => { self.skip(8)?; Ok(None) }
+            9 => {
+                let etype = self.u32()?;
+                let count = self.u64()? as usize;
+                match etype {
+                    0 | 1 | 7 => self.skip(count)?,
+                    2 | 3 => self.skip(count * 2)?,
+                    4 | 5 | 6 => self.skip(count * 4)?,
+                    10 | 11 | 12 => self.skip(count * 8)?,
+                    8 => {
+                        for _ in 0..count {
+                            let len = self.u64()? as usize;
+                            self.skip(len)?;
+                        }
+                    }
+                    _ => return Err(format!("Unsupported split GGUF array element type {etype}")),
+                }
+                Ok(None)
+            }
+            _ => Err(format!("Unsupported split GGUF value type {vtype}")),
+        }
+    }
+}
+
 impl GgufSplitMeta {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        use std::io::Read;
         let path_buf = path.as_ref().to_path_buf();
-        let mut f = std::fs::File::open(&path_buf)
+        let f = std::fs::File::open(&path_buf)
             .map_err(|e| format!("Failed to open split GGUF {:?}: {e}", path_buf))?;
-        let mut header = vec![0u8; 65536];
-        let n = f.read(&mut header).map_err(|e| format!("Read split GGUF header failed: {e}"))?;
-        header.truncate(n);
+        let mut cur = StreamCursor::new(f);
 
-        let mut cur = Cursor::new(&header);
-        if cur.read_bytes(4)? != b"GGUF" {
+        let mut magic = [0u8; 4];
+        cur.read_exact(&mut magic)?;
+        if &magic != b"GGUF" {
             return Err(format!("Invalid split GGUF magic in {:?}", path_buf));
         }
         let version = cur.u32()?;
@@ -555,11 +685,8 @@ impl GgufSplitMeta {
         for _ in 0..kv_count {
             let key = cur.string()?;
             let vtype = cur.u32()?;
-            let val = cur.value(vtype, &key)?;
-            if key == "general.alignment" {
-                if let Some(a) = val.as_usize() {
-                    alignment = a;
-                }
+            if let Some(a) = cur.skip_or_read_alignment(vtype, key == "general.alignment")? {
+                alignment = a;
             }
         }
 
@@ -600,6 +727,7 @@ impl GgufSplitMeta {
                     rel_offset,
                     file_offset,
                     nbytes,
+                    shard_idx: 0,
                 },
             );
         }

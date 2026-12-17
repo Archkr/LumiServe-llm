@@ -7,6 +7,26 @@ const PTX_QUANT_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_ge
 const PTX_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ops.ptx"));
 const PTX_ATTENTION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.ptx"));
 const PTX_QWEN4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.ptx"));
+const PTX_NEMOCHONK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemochonk.ptx"));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NemoMoeUpArgs16 {
+    pub up: [u64; 16],
+    pub tok_bi: [i32; 16],
+    pub n_jobs: i32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NemoMoeDownArgs16 {
+    pub down: [u64; 16],
+    pub weight: [f32; 16],
+    pub tok_bi: [i32; 16],
+    pub n_jobs: i32,
+    pub batch_b: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -45,6 +65,7 @@ pub struct GpuKernels {
     _mod_ops: CuModule,
     _mod_attn: CuModule,
     _mod_qwen4: CuModule,
+    _mod_nemochonk: CuModule,
 
     pub fn_quantize_q8_1: CuFunction,
     pub fn_rms_norm_q8_1: CuFunction,
@@ -142,6 +163,20 @@ pub struct GpuKernels {
     pub fn_q4_hc_stream_mean: CuFunction,
     pub fn_df2_dyn_conv: CuFunction,
     pub fn_df2_topk16: CuFunction,
+
+    pub fn_nc_hc_read_rms: CuFunction,
+    pub fn_nc_hc_write: CuFunction,
+    pub fn_nc_gdp_conv1d: CuFunction,
+    pub fn_nc_gdp_step: CuFunction,
+    pub fn_nc_gdp_commit: CuFunction,
+    pub fn_nc_gdp_gate_norm: CuFunction,
+    pub fn_nc_clamped_relu2: CuFunction,
+    pub fn_nc_moe_up_mxfp4: CuFunction,
+    pub fn_nc_moe_down_mxfp4: CuFunction,
+    pub fn_nc_layer_norm: CuFunction,
+    pub fn_nc_dsa_scores: CuFunction,
+    pub fn_nc_dsa_mqa: CuFunction,
+    pub fn_nc_mtp_eh_concat: CuFunction,
 }
 
 unsafe impl Send for GpuKernels {}
@@ -160,6 +195,7 @@ impl GpuKernels {
         let mod_ops = ctx.load_ptx(&with_nul(PTX_OPS))?;
         let mod_attn = ctx.load_ptx(&with_nul(PTX_ATTENTION))?;
         let mod_qwen4 = ctx.load_ptx(&with_nul(PTX_QWEN4))?;
+        let mod_nemochonk = ctx.load_ptx(&with_nul(PTX_NEMOCHONK))?;
 
         Ok(Self {
             fn_quantize_q8_1: ctx.get_fn(mod_gemv, "quantize_f32_to_q8_1")?,
@@ -259,10 +295,25 @@ impl GpuKernels {
             fn_df2_dyn_conv: ctx.get_fn(mod_qwen4, "dflash2_grouped_dyn_conv")?,
             fn_df2_topk16: ctx.get_fn(mod_qwen4, "dflash2_topk16_f32")?,
 
+            fn_nc_hc_read_rms: ctx.get_fn(mod_nemochonk, "nemochonk_hc_read_rms_q8_1")?,
+            fn_nc_hc_write: ctx.get_fn(mod_nemochonk, "nemochonk_hc_write")?,
+            fn_nc_gdp_conv1d: ctx.get_fn(mod_nemochonk, "nemochonk_gdp_conv1d_silu")?,
+            fn_nc_gdp_step: ctx.get_fn(mod_nemochonk, "nemochonk_gdp_step")?,
+            fn_nc_gdp_commit: ctx.get_fn(mod_nemochonk, "nemochonk_gdp_commit")?,
+            fn_nc_gdp_gate_norm: ctx.get_fn(mod_nemochonk, "nemochonk_gdp_gate_norm_q8_1")?,
+            fn_nc_clamped_relu2: ctx.get_fn(mod_nemochonk, "nemochonk_clamped_relu2_q8_1")?,
+            fn_nc_moe_up_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_moe_up_act_mxfp4")?,
+            fn_nc_moe_down_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_moe_down_add_mxfp4")?,
+            fn_nc_layer_norm: ctx.get_fn(mod_nemochonk, "nemochonk_layer_norm_q8_1")?,
+            fn_nc_dsa_scores: ctx.get_fn(mod_nemochonk, "nemochonk_dsa_indexer_scores")?,
+            fn_nc_dsa_mqa: ctx.get_fn(mod_nemochonk, "nemochonk_dsa_sparse_mqa_f16")?,
+            fn_nc_mtp_eh_concat: ctx.get_fn(mod_nemochonk, "nemochonk_mtp_eh_concat_q8_1")?,
+
             _mod_gemv: mod_gemv,
             _mod_ops: mod_ops,
             _mod_attn: mod_attn,
             _mod_qwen4: mod_qwen4,
+            _mod_nemochonk: mod_nemochonk,
         })
     }
 
@@ -1775,5 +1826,244 @@ impl GpuKernels {
             &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_df2_topk16, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    // ========================================================================
+    // NemoChonk (Mistral 5 / Nemotron Coalition) Kernels
+    // ========================================================================
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_hc_read_rms_q8_1(
+        &self, ctx: &CudaContext, streams: CuDevicePtr, read_w: CuDevicePtr, norm_w: CuDevicePtr,
+        out_f32: CuDevicePtr, out_q8: CuDevicePtr, d: i32, s: i32, eps: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = streams; let mut a1 = read_w; let mut a2 = norm_w;
+        let mut a3 = out_f32; let mut a4 = out_q8; let mut a5 = d; let mut a6 = s; let mut a7 = eps;
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_hc_read_rms, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_hc_write(
+        &self, ctx: &CudaContext, streams: CuDevicePtr, mix_w: CuDevicePtr, write_w: CuDevicePtr,
+        update: CuDevicePtr, d: i32, s: i32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = streams; let mut a1 = mix_w; let mut a2 = write_w; let mut a3 = update;
+        let mut a4 = d; let mut a5 = s; let mut a6 = batch;
+        let mut args: [*mut c_void; 7] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+        ];
+        let tot = (batch * d) as u32;
+        ctx.launch(self.fn_nc_hc_write, ((tot + 255) / 256, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_gdp_conv1d_silu(
+        &self, ctx: &CudaContext, q_raw: CuDevicePtr, k_raw: CuDevicePtr, v_raw: CuDevicePtr,
+        conv_w: CuDevicePtr, conv_state: CuDevicePtr, pending_buf: CuDevicePtr, conv_out: CuDevicePtr,
+        d_q: i32, d_k: i32, d_v: i32, batch: i32, commit: bool, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q_raw; let mut a1 = k_raw; let mut a2 = v_raw; let mut a3 = conv_w;
+        let mut a4 = conv_state; let mut a5 = pending_buf; let mut a6 = conv_out;
+        let mut a7 = d_q; let mut a8 = d_k; let mut a9 = d_v; let mut a10 = batch;
+        let mut a11: i32 = if commit { 1 } else { 0 };
+        let mut args: [*mut c_void; 12] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+        ];
+        let c = (d_q + d_k + d_v) as u32;
+        ctx.launch(self.fn_nc_gdp_conv1d, ((c + 255) / 256, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_gdp_step(
+        &self, ctx: &CudaContext, conv_out: CuDevicePtr, alpha_raw: CuDevicePtr, beta_raw: CuDevicePtr,
+        ssm_dt: CuDevicePtr, ssm_a: CuDevicePtr, state: CuDevicePtr,
+        pend_k: CuDevicePtr, pend_v: CuDevicePtr, pend_gb: CuDevicePtr, out: CuDevicePtr,
+        h: i32, r: i32, batch: i32, decay_min: f32, commit: bool, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = conv_out; let mut a1 = alpha_raw; let mut a2 = beta_raw;
+        let mut a3 = ssm_dt; let mut a4 = ssm_a; let mut a5 = state;
+        let mut a6 = pend_k; let mut a7 = pend_v; let mut a8 = pend_gb; let mut a9 = out;
+        let mut a10 = h; let mut a11 = r; let mut a12 = batch; let mut a13 = decay_min;
+        let mut a14: i32 = if commit { 1 } else { 0 };
+        let mut args: [*mut c_void; 15] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void,
+            &mut a14 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_gdp_step, (h as u32, 1, 4), (32, 4, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_gdp_commit(
+        &self, ctx: &CudaContext, state: CuDevicePtr, pend_k: CuDevicePtr, pend_v: CuDevicePtr,
+        pend_gb: CuDevicePtr, h: i32, n_steps: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = state; let mut a1 = pend_k; let mut a2 = pend_v; let mut a3 = pend_gb;
+        let mut a4 = h; let mut a5 = n_steps;
+        let mut args: [*mut c_void; 6] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_gdp_commit, (h as u32, 1, 4), (32, 4, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_gdp_gate_norm_q8_1(
+        &self, ctx: &CudaContext, gdn_out: CuDevicePtr, gate: CuDevicePtr, ssm_norm: CuDevicePtr,
+        out_f32: CuDevicePtr, out_q8: CuDevicePtr, h: i32, eps: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = gdn_out; let mut a1 = gate; let mut a2 = ssm_norm;
+        let mut a3 = out_f32; let mut a4 = out_q8; let mut a5 = h; let mut a6 = eps;
+        let mut args: [*mut c_void; 7] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_gdp_gate_norm, (h as u32, batch as u32, 1), (64, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_clamped_relu2_q8_1(
+        &self, ctx: &CudaContext, in_buf: CuDevicePtr, out_f32: CuDevicePtr, out_q8: CuDevicePtr,
+        k: i32, limit: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = in_buf; let mut a1 = out_f32; let mut a2 = out_q8; let mut a3 = k; let mut a4 = limit;
+        let mut args: [*mut c_void; 5] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_clamped_relu2, (((k + 31) / 32) as u32, batch as u32, 1), (32, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_moe_up_act_mxfp4(
+        &self, ctx: &CudaContext, mut job_args: NemoMoeUpArgs16, x_f32: CuDevicePtr, y_mid: CuDevicePtr,
+        n: i32, k: i32, limit: f32, stream: CuStream,
+    ) -> Result<(), String> {
+        if job_args.n_jobs <= 0 {
+            return Ok(());
+        }
+        let n_jobs = job_args.n_jobs as u32;
+        let mut a1 = x_f32; let mut a2 = y_mid; let mut a3 = n; let mut a4 = k; let mut a5 = limit;
+        let mut args: [*mut c_void; 6] = [
+            &mut job_args as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_moe_up_mxfp4, (((n + 3) / 4) as u32, n_jobs, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_moe_down_add_mxfp4(
+        &self, ctx: &CudaContext, mut job_args: NemoMoeDownArgs16, x_mid: CuDevicePtr, y_acc: CuDevicePtr,
+        n: i32, k: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        if job_args.n_jobs <= 0 {
+            return Ok(());
+        }
+        let batch_b = job_args.batch_b as u32;
+        let mut a1 = x_mid; let mut a2 = y_acc; let mut a3 = n; let mut a4 = k;
+        let mut args: [*mut c_void; 5] = [
+            &mut job_args as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_moe_down_mxfp4, (((n + 3) / 4) as u32, batch_b, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_layer_norm_q8_1(
+        &self, ctx: &CudaContext, x: CuDevicePtr, w: CuDevicePtr, bias: CuDevicePtr,
+        out_f32: CuDevicePtr, out_q8: CuDevicePtr, idx_k_cache: CuDevicePtr,
+        dim: i32, eps: f32, start_pos: i32, d_pos_ptr: CuDevicePtr, max_seq: i32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = x; let mut a1 = w; let mut a2 = bias;
+        let mut a3 = out_f32; let mut a4 = out_q8; let mut a5 = idx_k_cache;
+        let mut a6 = dim; let mut a7 = eps; let mut a8 = start_pos; let mut a9 = d_pos_ptr; let mut a10 = max_seq;
+        let mut args: [*mut c_void; 11] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_layer_norm, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_dsa_indexer_scores(
+        &self, ctx: &CudaContext, iq: CuDevicePtr, iw: CuDevicePtr, idx_k_cache: CuDevicePtr,
+        scores: CuDevicePtr, h_idx: i32, d_idx: i32, start_pos: i32, score_stride: i32,
+        iw_scale: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = iq; let mut a1 = iw; let mut a2 = idx_k_cache; let mut a3 = scores;
+        let mut a4 = h_idx; let mut a5 = d_idx; let mut a6 = start_pos; let mut a7 = score_stride; let mut a8 = iw_scale;
+        let mut args: [*mut c_void; 9] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_dsa_scores, (((score_stride + 3) / 4) as u32, batch as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_dsa_sparse_mqa_f16(
+        &self, ctx: &CudaContext, q: CuDevicePtr, k_cache: CuDevicePtr, v_cache: CuDevicePtr,
+        topk_idx: CuDevicePtr, out_f32: CuDevicePtr, out_q8: CuDevicePtr,
+        n_q_heads: i32, n_kv_heads: i32, head_dim: i32, n_sel: i32, topk_stride: i32,
+        scale: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q; let mut a1 = k_cache; let mut a2 = v_cache; let mut a3 = topk_idx;
+        let mut a4 = out_f32; let mut a5 = out_q8; let mut a6 = n_q_heads; let mut a7 = n_kv_heads;
+        let mut a8 = head_dim; let mut a9 = n_sel; let mut a10 = topk_stride; let mut a11 = scale;
+        let mut args: [*mut c_void; 12] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_dsa_mqa, (n_q_heads as u32, batch as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn nc_mtp_eh_concat_q8_1(
+        &self, ctx: &CudaContext, e_in: CuDevicePtr, h_in: CuDevicePtr, enorm: CuDevicePtr, hnorm: CuDevicePtr,
+        out_f32: CuDevicePtr, out_q8: CuDevicePtr, d: i32, eps: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = e_in; let mut a1 = h_in; let mut a2 = enorm; let mut a3 = hnorm;
+        let mut a4 = out_f32; let mut a5 = out_q8; let mut a6 = d; let mut a7 = eps;
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_nc_mtp_eh_concat, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
     }
 }

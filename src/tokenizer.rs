@@ -1,6 +1,13 @@
 use std::collections::HashMap;
 use crate::gguf::{GgufFile, GgufValue};
 
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning_content: Option<String>,
+}
+
 /// Pure Rust Byte-Level BPE Tokenizer (supports GPT-2 / Qwen2 / Qwen3 / LFM2 / GPT-4o GGUF vocabs)
 pub struct Tokenizer {
     pub vocab: Vec<String>,
@@ -49,6 +56,26 @@ fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
 }
 
 impl Tokenizer {
+    #[cfg(test)]
+    pub fn dummy_for_arch(arch: &str) -> Self {
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
+        Self {
+            vocab: Vec::new(),
+            token_to_id: HashMap::new(),
+            merges: HashMap::new(),
+            special_tokens: Vec::new(),
+            bos_id: Some(1),
+            eos_id: 2,
+            eot_ids: vec![2],
+            add_bos: arch == "nemochonk",
+            arch: arch.to_string(),
+            has_think_template: arch == "nemochonk" || arch == "qwen3" || arch == "qwen4exp",
+            is_mistral_inst: false,
+            byte_to_char,
+            char_to_byte,
+        }
+    }
+
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, String> {
         let vocab = match gguf.metadata.get("tokenizer.ggml.tokens") {
             Some(GgufValue::ArrStr(v)) => v.clone(),
@@ -146,6 +173,12 @@ impl Tokenizer {
         let sys = system.unwrap_or("You are a helpful, concise AI assistant.");
         let suppress_think = self.has_think_template && !think.unwrap_or(false);
         match self.arch.as_str() {
+            "nemochonk" => {
+                let effort = if think.unwrap_or(false) { "high" } else { "low" };
+                format!(
+                    "[SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{user_prompt}[/INST]"
+                )
+            }
             "qwen4exp" => {
                 let effort = if think.unwrap_or(false) { "high" } else { "off" };
                 let sys_block = if system.is_some() {
@@ -209,6 +242,9 @@ impl Tokenizer {
     pub fn format_chat_followup_ex(&self, user_prompt: &str, think: Option<bool>) -> String {
         let suppress_think = self.has_think_template && !think.unwrap_or(false);
         match self.arch.as_str() {
+            "nemochonk" => {
+                format!("</s>[INST]{user_prompt}[/INST]")
+            }
             "qwen4exp" => {
                 if !think.unwrap_or(false) {
                     format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>")
@@ -247,6 +283,244 @@ impl Tokenizer {
                 }
             }
             _ => format!("\nUser: {user_prompt}\nAssistant: "),
+        }
+    }
+
+    /// Format a full OpenAI-style multi-turn `messages[]` array into the model's native chat template.
+    /// Supports assistant prefill (when the last message is `role == "assistant"`), mid-conversation
+    /// system/author's-note blocks (common in Lumiverse / SillyTavern), and `reasoning_effort`.
+    pub fn format_messages(
+        &self,
+        messages: &[ChatMessage],
+        think: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> String {
+        if messages.is_empty() {
+            return String::new();
+        }
+        let last_is_assistant = messages.last().map(|m| m.role == "assistant").unwrap_or(false);
+        let mut out = String::new();
+
+        match self.arch.as_str() {
+            "nemochonk" => {
+                // Collect leading consecutive system messages (Lumiverse/SillyTavern often send multiple!)
+                let mut idx = 0usize;
+                let mut lead_sys = String::new();
+                while idx < messages.len() && messages[idx].role == "system" {
+                    if !lead_sys.is_empty() && !messages[idx].content.is_empty() {
+                        lead_sys.push_str("\n\n");
+                    }
+                    lead_sys.push_str(&messages[idx].content);
+                    idx += 1;
+                }
+                if !lead_sys.is_empty() {
+                    out.push_str("[SYSTEM_PROMPT]");
+                    out.push_str(&lead_sys);
+                    out.push_str("[/SYSTEM_PROMPT]");
+                }
+                let effort = match reasoning_effort {
+                    Some("low") => "low",
+                    Some("high") => "high",
+                    Some("max") => "max",
+                    _ => if think.unwrap_or(false) { "high" } else { "low" },
+                };
+                out.push_str("[MODEL_SETTINGS]{\"reasoning_effort\": \"");
+                out.push_str(effort);
+                out.push_str("\"}[/MODEL_SETTINGS]");
+
+                for (off, msg) in messages[idx..].iter().enumerate() {
+                    let is_last = idx + off + 1 == messages.len();
+                    match msg.role.as_str() {
+                        "system" => {
+                            out.push_str("[SYSTEM_PROMPT]");
+                            out.push_str(&msg.content);
+                            out.push_str("[/SYSTEM_PROMPT]");
+                        }
+                        "user" => {
+                            out.push_str("[INST]");
+                            out.push_str(&msg.content);
+                            out.push_str("[/INST]");
+                        }
+                        "assistant" => {
+                            if let Some(ref rc) = msg.reasoning_content {
+                                if !rc.is_empty() {
+                                    out.push_str("[THINK]");
+                                    out.push_str(rc);
+                                    out.push_str("[/THINK]");
+                                }
+                            }
+                            out.push_str(&msg.content);
+                            if !is_last {
+                                out.push_str("</s>");
+                            }
+                        }
+                        "tool" => {
+                            out.push_str("[TOOL_RESULTS]");
+                            out.push_str(&msg.content);
+                            out.push_str("[/TOOL_RESULTS]");
+                        }
+                        _ => {
+                            out.push_str("[INST]");
+                            out.push_str(&msg.content);
+                            out.push_str("[/INST]");
+                        }
+                    }
+                }
+                out
+            }
+            "qwen4exp" => {
+                let effort = match reasoning_effort {
+                    Some("off") | Some("none") => "off",
+                    Some("low") => "low",
+                    Some("medium") => "medium",
+                    Some("high") | Some("max") => "high",
+                    _ => if think.unwrap_or(false) { "high" } else { "off" },
+                };
+                out.push_str("<|im_start|>system\nReasoning effort is set to ");
+                out.push_str(effort);
+                out.push_str(".<|im_end|>\n");
+                for (i, msg) in messages.iter().enumerate() {
+                    let is_last = i + 1 == messages.len();
+                    out.push_str("<|im_start|>");
+                    out.push_str(&msg.role);
+                    out.push('\n');
+                    if msg.role == "assistant" {
+                        if let Some(ref rc) = msg.reasoning_content {
+                            if !rc.is_empty() {
+                                out.push_str("<think>");
+                                out.push_str(rc);
+                                out.push_str("</think>");
+                            }
+                        }
+                    }
+                    out.push_str(&msg.content);
+                    if !(is_last && msg.role == "assistant") {
+                        out.push_str("<|im_end|>\n");
+                    }
+                }
+                if !last_is_assistant {
+                    if effort == "off" {
+                        out.push_str("<|im_start|>assistant\n<think></think>");
+                    } else {
+                        out.push_str("<|im_start|>assistant\n<think>");
+                    }
+                }
+                out
+            }
+            "qwen2" | "qwen3" | "qwen3moe" | "lfm2moe" | "lfm2" => {
+                let suppress_think = self.has_think_template && !think.unwrap_or(false);
+                for (i, msg) in messages.iter().enumerate() {
+                    let is_last = i + 1 == messages.len();
+                    out.push_str("<|im_start|>");
+                    out.push_str(&msg.role);
+                    out.push('\n');
+                    if msg.role == "assistant" {
+                        if let Some(ref rc) = msg.reasoning_content {
+                            if !rc.is_empty() {
+                                out.push_str("<think>\n");
+                                out.push_str(rc);
+                                out.push_str("\n</think>\n\n");
+                            }
+                        }
+                    }
+                    out.push_str(&msg.content);
+                    if !(is_last && msg.role == "assistant") {
+                        out.push_str("<|im_end|>\n");
+                    }
+                }
+                if !last_is_assistant {
+                    if suppress_think {
+                        out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                    } else {
+                        out.push_str("<|im_start|>assistant\n");
+                    }
+                }
+                out
+            }
+            "gpt-oss" => {
+                for (i, msg) in messages.iter().enumerate() {
+                    let is_last = i + 1 == messages.len();
+                    out.push_str("<|start|>");
+                    out.push_str(&msg.role);
+                    if msg.role == "assistant" {
+                        out.push_str("<|channel|>final");
+                    }
+                    out.push_str("<|message|>");
+                    out.push_str(&msg.content);
+                    if !(is_last && msg.role == "assistant") {
+                        out.push_str("<|end|>");
+                    }
+                }
+                if !last_is_assistant {
+                    out.push_str("<|start|>assistant<|channel|>final<|message|>");
+                }
+                out
+            }
+            "llama" => {
+                if self.is_mistral_inst {
+                    let mut sys_prefix = String::new();
+                    for (i, msg) in messages.iter().enumerate() {
+                        let is_last = i + 1 == messages.len();
+                        match msg.role.as_str() {
+                            "system" => {
+                                if !sys_prefix.is_empty() {
+                                    sys_prefix.push_str("\n\n");
+                                }
+                                sys_prefix.push_str(&msg.content);
+                            }
+                            "user" => {
+                                out.push_str("[INST]");
+                                if !sys_prefix.is_empty() {
+                                    out.push_str(&sys_prefix);
+                                    out.push_str("\n\n");
+                                    sys_prefix.clear();
+                                }
+                                out.push_str(&msg.content);
+                                out.push_str("[/INST]");
+                            }
+                            "assistant" => {
+                                out.push_str(&msg.content);
+                                if !is_last {
+                                    out.push_str("</s>");
+                                }
+                            }
+                            _ => {
+                                out.push_str("[INST]");
+                                out.push_str(&msg.content);
+                                out.push_str("[/INST]");
+                            }
+                        }
+                    }
+                } else {
+                    out.push_str("<|begin_of_text|>");
+                    for (i, msg) in messages.iter().enumerate() {
+                        let is_last = i + 1 == messages.len();
+                        out.push_str("<|start_header_id|>");
+                        out.push_str(&msg.role);
+                        out.push_str("<|end_header_id|>\n\n");
+                        out.push_str(&msg.content);
+                        if !(is_last && msg.role == "assistant") {
+                            out.push_str("<|eot_id|>");
+                        }
+                    }
+                    if !last_is_assistant {
+                        out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                    }
+                }
+                out
+            }
+            _ => {
+                for msg in messages {
+                    out.push_str(&msg.role);
+                    out.push_str(": ");
+                    out.push_str(&msg.content);
+                    out.push('\n');
+                }
+                if !last_is_assistant {
+                    out.push_str("assistant: ");
+                }
+                out
+            }
         }
     }
 
@@ -463,7 +737,16 @@ impl Tokenizer {
         }
         let s = &self.vocab[idx];
         // Special tokens: return empty or literal depending on type
-        if (s.starts_with("<|") && s.ends_with("|>")) || s == "<s>" || s == "</s>" || s == "[INST]" || s == "[/INST]" {
+        if (s.starts_with("<|") && s.ends_with("|>"))
+            || s == "<s>"
+            || s == "</s>"
+            || s == "[INST]"
+            || s == "[/INST]"
+            || s == "[SYSTEM_PROMPT]"
+            || s == "[/SYSTEM_PROMPT]"
+            || s == "[MODEL_SETTINGS]"
+            || s == "[/MODEL_SETTINGS]"
+        {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(s.len());

@@ -2,11 +2,12 @@
 
 **A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB GPU + 16 GB RAM).**
 
-Most AI tools like Ollama or `llama.cpp` slow down to a crawl—or crash with Out-of-Memory errors—when you try to run big 25 GB–51 GB models on a 4 GB laptop GPU. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA code to solve that exact problem.
+Most AI tools like Ollama or `llama.cpp` slow down to a crawl—or crash with Out-of-Memory errors—when you try to run big 25 GB–53 GB models on a 4–8 GB laptop GPU. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA code to solve that exact problem.
 
-- **Tiny & Zero Setup:** Compiles to a single **`2.48 MB` `.exe`** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
+- **Tiny & Zero Setup:** Compiles to a single standalone `.exe` — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
 - **3× to 6× Faster on 4 GB VRAM Laptops:** Runs 8B–30B MoE models at **42–57 tokens/sec** on an RTX 3050 (4 GB VRAM) + 16 GB RAM laptop.
-- **Runs 25 GB – 51 GB Models Safely:** Streams models bigger than your entire RAM directly from your SSD without freezing Windows (always leaves `>= 1.5 GB` RAM free for your OS).
+- **Runs 25 GB – 53 GB+ Models Safely:** Streams multi-shard models bigger than your entire RAM directly from your SSD without freezing Windows (always leaves `>= 1.5 GB` RAM free for your OS) — including **95B-A7B NemoChonk** at **50K context** with sparse attention.
+- **Built-in OpenAI-Compatible API Server (`serve`):** Pure-Rust HTTP/1.1 + SSE server ready for **Lumiverse**, **SillyTavern**, OpenWebUI, and OpenAI SDKs with multi-turn KV/recurrent prefix cache reuse and `[THINK]`/`<think>` reasoning extraction.
 
 ![FerrousLLM vs llama.cpp vs Ollama Benchmark](benchmarks/benchmark_comparison.png)
 
@@ -122,6 +123,10 @@ python scripts/download_hf_gguf.py unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q2_K
 # 4) Run 51 GB Qwen4-35B-A3B (UD-Q6_K) with built-in MTP speculative decoding + 0 MB RAM Engram!
 #    (Place both split files in .\models\ or pass --ple <path-to-split-2.gguf>)
 .\target\release\ferrous-llm.exe chat --model .\models\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --spec mtp --spec-k 3 --no-think --ctx 1024 --threads 6
+
+# 5) Serve 53 GB NemoChonk-Nano-95B-A7B (multi-shard MXFP4) at 50K context for Lumiverse / SillyTavern!
+#    (Auto-discovers all shards from -00001-of-00002.gguf and activates DSA sparse attention above 2048 ctx)
+.\target\release\ferrous-llm.exe serve --model .\models\NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --ctx 50000 --port 8080
 ```
 
 **Useful in-chat commands:**
@@ -130,10 +135,31 @@ python scripts/download_hf_gguf.py unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q2_K
 - `/clear` — start a new conversation (keeps hot experts warm in VRAM!)
 - `/exit` — quit chat
 
-**Run the built-in math & GPU verification suite (9 unit tests):**
+**Run the built-in math, server & GPU verification suite (11 unit tests):**
 ```powershell
 cargo test --release -- --nocapture
 ```
+
+---
+
+## OpenAI-Compatible API Server (`serve`)
+
+FerrousLLM includes a zero-dependency OpenAI-compatible HTTP/1.1 + SSE server built for frontends like **Lumiverse**, **SillyTavern**, **OpenWebUI**, and OpenAI SDKs:
+
+```powershell
+.\target\release\ferrous-llm.exe serve `
+  --model .\models\NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf `
+  --ctx 50000 `
+  --host 127.0.0.1 `
+  --port 8080
+```
+
+Point your frontend to **`http://127.0.0.1:8080/v1`** (any placeholder API key).
+
+- **Routes:** `GET /health`, `GET /v1/models` (`/models`), `GET /props` (exposes `n_ctx`), `POST /v1/chat/completions` (`/chat/completions`), `POST /v1/completions` (`/completions`), `POST /tokenize`, plus full CORS (`OPTIONS`).
+- **Incremental Prefix Cache Reuse:** Multi-turn conversations automatically reuse the cached KV / DSA / GDP / GDN state for the shared prefix, evaluating only newly appended turn tokens (cutting TTFT dramatically on long 20K–50K chats) while aborting decode immediately if the client stops generation.
+- **Reasoning Extraction:** Splits `[THINK]...[/THINK]` (NemoChonk / Mistral v15) and `<think>...</think>` (Qwen3/4) into OpenAI-style `reasoning_content` deltas and re-injects `reasoning_content` across turns. Pass `--reasoning-format none` to stream raw tags inline.
+- **Per-Request Sampling Overrides:** Accepts `temperature`, `top_p`, `top_k`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n`, `max_tokens` / `max_completion_tokens` / `n_predict`, `stop` (string or array), `seed`, `stream`, `stream_options.include_usage`, and `reasoning_effort` (`low` / `high` / `max` on NemoChonk; `off` / `low` / `medium` / `high` on Qwen4). Server defaults (`temp=0.7`, `top_p=0.95`, `top_k=40`, `max_tokens=2048`) can also be configured via CLI flags.
 
 ---
 
@@ -143,17 +169,17 @@ Because FerrousLLM is written **100% from scratch** (not a `llama.cpp` wrapper),
 
 ### What Works Today (Including Untested Sizes & Fine-Tunes)
 - **Supported Architectures:**
-  - **MoE:** `Qwen4-MoE` (`qwen4exp` + Engram + MTP/DFlash2), `Qwen3-MoE` (`qwen3moe`, e.g., 30B-A3B), `LFM2 / LFM2.5-MoE` (`lfm2moe`, e.g., 8B-A1B / 24B-A2B), `gpt-oss` (`gpt-oss`, e.g., 20B).
+  - **MoE:** `NemoChonk` (`nemochonk`, e.g., `mistralai/NemoChonk-Nano-95B-A7B-Preview`: Wide-Residual HC=3, Gated Delta Product R=3, NoPE MQA + DeepSeek Sparse Attention top-2048, MXFP4 Latent Shortcut MoE, multi-shard GGUF, optional `blk.40` MTP), `Qwen4-MoE` (`qwen4exp` + Engram + MTP/DFlash2), `Qwen3-MoE` (`qwen3moe`, e.g., 30B-A3B), `LFM2 / LFM2.5-MoE` (`lfm2moe`, e.g., 8B-A1B / 24B-A2B), `gpt-oss` (`gpt-oss`, e.g., 20B).
   - **Dense:** `Llama` / `Mistral` / `SmolLM` (`llama`), `Qwen2 / Qwen2.5` (`qwen2`), `Qwen3` (`qwen3`).
 - **Supported GGUF Quantizations:**  
-  `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M` / `Q4_K_S`), `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`.
+  `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M` / `Q4_K_S`), `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32` (including multi-shard split GGUFs `*-00001-of-0000N.gguf`).
 - **Automatic Hardware Scaling:** Automatically detects your GPU's free VRAM, system RAM (up to 128 GB+), and CPU SIMD (`AVX-512 VNNI` or `AVX2`) at startup.
 
 ### Current Gaps / Not Supported Yet
-- **Architectures not yet implemented:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, and Vision/Multimodal (VL) models. *(Unsupported models exit cleanly at load time with an error message.)*
+- **Architectures not yet implemented:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, and Vision/Multimodal (VL) / Pixtral image inputs (NemoChonk runs text-only). *(Unsupported models exit cleanly at load time with an error message.)*
 - **Quantizations not yet implemented:** I-quants (`IQ1`, `IQ2`, `IQ3`, `IQ4_XS` / `IQ4_NL`) and legacy `Q4_1` / `Q5_1`.
 - **Hardware / OS not yet supported:** Requires an NVIDIA GPU on 64-bit Windows (`nvcuda.dll`). No CPU-only fallback without an NVIDIA GPU, no AMD/Intel GPU backend, and no Linux / macOS / ARM builds yet.
-- **Physical Testing Note:** All benchmark numbers above were physically measured on an **NVIDIA RTX 3050 Laptop (4 GB VRAM) + 16 GB RAM**. Universal **PTX 8.0 (`sm_75`)** forward-compatibility targets GTX 16xx through RTX 50xx (`sm_120`), though RTX 40xx/50xx cards have not been physically benchmarked by the author yet — community benchmark reports are welcome!
+- **Physical Testing Note:** The 4 GB benchmark table above was physically measured on an **NVIDIA RTX 3050 Laptop (4 GB VRAM) + 16 GB RAM**. Multi-shard **NemoChonk-Nano-95B-A7B (53.36 GB MXFP4)** + `serve` at **50K context (`DSA=active`)** was additionally verified on an **NVIDIA RTX 4070 Laptop (8 GB VRAM) + 32 GB RAM** (`3.5s` load, `6.46 GB` VRAM, `7.2–12.5 T/s` warm). Universal **PTX 8.0 (`sm_75`)** forward-compatibility targets GTX 16xx through RTX 50xx (`sm_120`).
 
 ---
 
@@ -190,11 +216,12 @@ Normal inference engines offload **whole layers** onto your GPU (`-ngl` / `-ncmo
 - **Zero-Trap Windows WDDM Sync**: Replaces 48× per-layer `cuStreamSynchronize` kernel traps with mapped-pinned host spin-sync (`signal_host_flag`) and fuses CPU MoE residual adds directly into CUDA Graphs (`vec_add_if_flag`).
 - **Indirect-Control Graphed GPU MoE**: Collapses multi-expert Gate/Up + SwiGLU + Down GPU launches into a single `cuGraphLaunch` per layer (`MoeIndirectCtrl`).
 - **Laptop GPU P0 Boost Micro-Heartbeat**: Prevents Windows/NVIDIA from dropping laptop GPUs into P8 idle clocks (`405 MHz` VRAM) during long CPU/NVMe MoE layers via a live-calibrated `0.60 ms` register-only pulse.
-- **Native Speculative Decoding**: Built-in `Qwen4` Multi-Token Prediction (`blk.40` MTP with `0.08 ms` zero-MoE KV catchup), `DFlash2` block-diffusion drafting, and lossless multi-order N-Gram prompt lookup.
+- **Native Speculative Decoding**: Built-in `Qwen4` and `NemoChonk` Multi-Token Prediction (`blk.40` MTP with zero-MoE KV catchup), `DFlash2` block-diffusion drafting, and lossless multi-order N-Gram prompt lookup.
+- **Long-Context Sparse Attention (DSA)**: Custom CUDA Lightning Indexer + Top-2048 Sparse NoPE MQA kernels (`nemochonk.cu`) enabling 50K+ context on 8 GB laptop GPUs without quadratic attention bottlenecks.
 - **Custom Quantized Kernels (Hand-written CUDA PTX + AVX-512 VNNI / AVX2)**: Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`.
 
 ### Supported Model Architectures
-- **MoE Models:** `Qwen4-MoE` (`qwen4exp`: Hyper-Connections, Gated Delta Net, FullAttn HD=256, SSD-Direct PLE Engram, MTP, DFlash2), `Qwen3-MoE`, `LFM2 / LFM2.5-MoE` (ShortConv + GQA + MoE), `gpt-oss` (MXFP4 + SwiGLU-OAI + Attention Sinks).
+- **MoE Models:** `NemoChonk` (`nemochonk`: Wide-Residual HC=3, Gated Delta Product R=3, NoPE MQA + DSA Sparse Attention, MXFP4 Latent Shortcut MoE, multi-shard Direct I/O, MTP), `Qwen4-MoE` (`qwen4exp`: Hyper-Connections, Gated Delta Net, FullAttn HD=256, SSD-Direct PLE Engram, MTP, DFlash2), `Qwen3-MoE`, `LFM2 / LFM2.5-MoE` (ShortConv + GQA + MoE), `gpt-oss` (MXFP4 + SwiGLU-OAI + Attention Sinks).
 - **Dense Models:** `Llama`, `Mistral`, `Qwen2`, `Qwen3` (VRAM-resident full CUDA Graphs + hybrid GPU/RAM/Ping-Pong NVMe streaming for 12B–24B dense models).
 
 ### Architecture & Engineering Docs

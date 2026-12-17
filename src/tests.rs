@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use crate::cuda::{CudaContext, GpuBuf, MappedPinnedBuf};
-use crate::gpu_ops::{GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl};
+use crate::gpu_ops::{
+    GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl, NemoMoeDownArgs16, NemoMoeUpArgs16,
+};
+use crate::nemochonk::{clamped_relu2_scalar, route_nemochonk_topk};
 use crate::model::{ModelArch, ModelConfig, cpu_apply_rope_head, cpu_gqa_attention_head};
 use crate::quant::{
     CpuPool, CpuQ8Block, GgmlType, KVALUES_MXFP4, dequantize_row, detect_avx512_vnni,
@@ -1698,4 +1701,524 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
         }
         assert!(rel_du < 0.015, "DualGateUp Q8_0 mismatch: rel={rel_du}");
     }
+}
+
+#[test]
+fn test_nemochonk_kernels_and_routing_vs_fp32_ref() {
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+    let stream = cuda.compute_stream;
+    let mut seed = 0x5EED_C40C_95B0_A7B1u64;
+
+    let sig = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
+    let silu = |x: f32| x * sig(x);
+
+    // 1. Static 3-stream Wide Residual Read+RMSNorm & Mix+Write
+    {
+        let b = 3usize;
+        let s = 3usize;
+        let d = 512usize;
+        let eps = 1e-5f32;
+        let streams: Vec<f32> = (0..b * s * d).map(|_| 0.5 * pseudo_rng(&mut seed)).collect();
+        let read_w: Vec<f32> = (0..s).map(|_| 0.2 + 0.5 * pseudo_rng(&mut seed).abs()).collect();
+        let write_w: Vec<f32> = (0..s).map(|_| 0.5 + 0.5 * pseudo_rng(&mut seed).abs()).collect();
+        let mut mix_w = vec![0.0f32; s * s];
+        for i in 0..s {
+            mix_w[i * s + i] = 0.92 + 0.05 * pseudo_rng(&mut seed).abs();
+        }
+        let norm_w: Vec<f32> = (0..d).map(|_| 0.8 + 0.4 * pseudo_rng(&mut seed)).collect();
+        let update: Vec<f32> = (0..b * d).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+
+        let d_st = GpuBuf::from_f32(&cuda, &streams).unwrap();
+        let d_rw = GpuBuf::from_f32(&cuda, &read_w).unwrap();
+        let d_ww = GpuBuf::from_f32(&cuda, &write_w).unwrap();
+        let d_mw = GpuBuf::from_f32(&cuda, &mix_w).unwrap();
+        let d_nw = GpuBuf::from_f32(&cuda, &norm_w).unwrap();
+        let d_up = GpuBuf::from_f32(&cuda, &update).unwrap();
+        let d_out = GpuBuf::alloc(&cuda, b * d * 4).unwrap();
+        let d_q8 = GpuBuf::alloc(&cuda, b * (d / 32) * 40).unwrap();
+
+        kernels.nc_hc_read_rms_q8_1(&cuda, d_st.ptr, d_rw.ptr, d_nw.ptr, d_out.ptr, d_q8.ptr, d as i32, s as i32, eps, b as i32, stream).unwrap();
+        kernels.nc_hc_write(&cuda, d_st.ptr, d_mw.ptr, d_ww.ptr, d_up.ptr, d as i32, s as i32, b as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got_out = vec![0.0f32; b * d];
+        let mut got_st = vec![0.0f32; b * s * d];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_out.as_mut_ptr() as *mut u8, got_out.len() * 4) }, d_out.ptr).unwrap();
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_st.as_mut_ptr() as *mut u8, got_st.len() * 4) }, d_st.ptr).unwrap();
+
+        let mut max_r_err = 0.0f32;
+        let mut max_w_err = 0.0f32;
+        for bi in 0..b {
+            let mut sum_v = vec![0.0f32; d];
+            for si in 0..s {
+                for di in 0..d {
+                    sum_v[di] += read_w[si] * streams[(bi * s + si) * d + di];
+                }
+            }
+            let inv_rms = 1.0f32 / (sum_v.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
+            for di in 0..d {
+                let rv = sum_v[di] * inv_rms * norm_w[di];
+                max_r_err = max_r_err.max((rv - got_out[bi * d + di]).abs());
+            }
+            for so in 0..s {
+                for di in 0..d {
+                    let mut acc = write_w[so] * update[bi * d + di];
+                    for si in 0..s {
+                        acc += mix_w[so * s + si] * streams[(bi * s + si) * d + di];
+                    }
+                    max_w_err = max_w_err.max((acc - got_st[(bi * s + so) * d + di]).abs());
+                }
+            }
+        }
+        eprintln!("  [NemoChonk WideResidual S=3 B={b}] read_err={max_r_err:.2e} | write_err={max_w_err:.2e}");
+        assert!(max_r_err < 1e-4 && max_w_err < 1e-5, "WideResidual mismatch: r={max_r_err} w={max_w_err}");
+    }
+
+    // 2. Gated DeltaProduct (R=3 Householder updates/tok, H=24, S_k=128, S_v=64) + Speculative Rollback + GateNorm
+    {
+        let h = 24usize;
+        let sk = 128usize;
+        let sv = 64usize;
+        let r = 3usize;
+        let b = 4usize;
+        let n_keep = 2usize;
+        let d_q = h * sk;
+        let d_k = r * h * sk;
+        let d_v = r * h * sv;
+        let conv_c = d_q + d_k + d_v;
+        let eps = 1e-5f32;
+        let decay_min = -4.0f32;
+
+        let q_raw: Vec<f32> = (0..b * d_q).map(|_| 0.35 * pseudo_rng(&mut seed)).collect();
+        let k_raw: Vec<f32> = (0..b * d_k).map(|_| 0.35 * pseudo_rng(&mut seed)).collect();
+        let v_raw: Vec<f32> = (0..b * d_v).map(|_| 0.35 * pseudo_rng(&mut seed)).collect();
+        let gate_raw: Vec<f32> = (0..b * h * sv).map(|_| 0.5 * pseudo_rng(&mut seed)).collect();
+        let alpha_raw: Vec<f32> = (0..b * h).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+        let beta_raw: Vec<f32> = (0..b * r * h).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+        let conv_w: Vec<f32> = (0..conv_c * 4).map(|_| 0.25 * pseudo_rng(&mut seed)).collect();
+        let ssm_dt: Vec<f32> = (0..h).map(|_| 0.3 * pseudo_rng(&mut seed)).collect();
+        let ssm_a: Vec<f32> = (0..h).map(|_| -(0.2 + 0.5 * pseudo_rng(&mut seed).abs())).collect();
+        let ssm_norm: Vec<f32> = (0..h * sv).map(|_| 0.8 + 0.3 * pseudo_rng(&mut seed)).collect();
+        let init_state: Vec<f32> = (0..h * sv * sk).map(|_| 0.05 * pseudo_rng(&mut seed)).collect();
+        let init_conv: Vec<f32> = (0..3 * conv_c).map(|_| 0.2 * pseudo_rng(&mut seed)).collect();
+
+        let d_q_in = GpuBuf::from_f32(&cuda, &q_raw).unwrap();
+        let d_k_in = GpuBuf::from_f32(&cuda, &k_raw).unwrap();
+        let d_v_in = GpuBuf::from_f32(&cuda, &v_raw).unwrap();
+        let d_gate = GpuBuf::from_f32(&cuda, &gate_raw).unwrap();
+        let d_alpha = GpuBuf::from_f32(&cuda, &alpha_raw).unwrap();
+        let d_beta = GpuBuf::from_f32(&cuda, &beta_raw).unwrap();
+        let d_cw = GpuBuf::from_f32(&cuda, &conv_w).unwrap();
+        let d_dt = GpuBuf::from_f32(&cuda, &ssm_dt).unwrap();
+        let d_a = GpuBuf::from_f32(&cuda, &ssm_a).unwrap();
+        let d_sn = GpuBuf::from_f32(&cuda, &ssm_norm).unwrap();
+
+        let d_conv_st = GpuBuf::from_f32(&cuda, &init_conv).unwrap();
+        let d_conv_pend = GpuBuf::alloc(&cuda, (3 + b) * conv_c * 4).unwrap();
+        let d_conv_out = GpuBuf::alloc(&cuda, b * conv_c * 4).unwrap();
+        let d_s = GpuBuf::from_f32(&cuda, &init_state).unwrap();
+        let d_pk = GpuBuf::alloc(&cuda, b * r * h * sk * 4).unwrap();
+        let d_pv = GpuBuf::alloc(&cuda, b * r * h * sv * 4).unwrap();
+        let d_pgb = GpuBuf::alloc(&cuda, b * r * 2 * h * 4).unwrap();
+        let d_gdp_out = GpuBuf::alloc(&cuda, b * h * sv * 4).unwrap();
+        let d_gn_out = GpuBuf::alloc(&cuda, b * h * sv * 4).unwrap();
+
+        // Run commit=false for B=4, then commit ONLY n_keep=2 tokens!
+        kernels.nc_gdp_conv1d_silu(&cuda, d_q_in.ptr, d_k_in.ptr, d_v_in.ptr, d_cw.ptr, d_conv_st.ptr, d_conv_pend.ptr, d_conv_out.ptr, d_q as i32, d_k as i32, d_v as i32, b as i32, false, stream).unwrap();
+        kernels.nc_gdp_step(&cuda, d_conv_out.ptr, d_alpha.ptr, d_beta.ptr, d_dt.ptr, d_a.ptr, d_s.ptr, d_pk.ptr, d_pv.ptr, d_pgb.ptr, d_gdp_out.ptr, h as i32, r as i32, b as i32, decay_min, false, stream).unwrap();
+        kernels.nc_gdp_gate_norm_q8_1(&cuda, d_gdp_out.ptr, d_gate.ptr, d_sn.ptr, d_gn_out.ptr, 0, h as i32, eps, b as i32, stream).unwrap();
+        kernels.q4_conv_commit(&cuda, d_conv_st.ptr, d_conv_pend.ptr, n_keep as i32, 3, conv_c as i32, stream).unwrap();
+        kernels.nc_gdp_commit(&cuda, d_s.ptr, d_pk.ptr, d_pv.ptr, d_pgb.ptr, h as i32, (n_keep * r) as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got_gn = vec![0.0f32; b * h * sv];
+        let mut got_s_rb = vec![0.0f32; h * sv * sk];
+        let mut got_c_rb = vec![0.0f32; 3 * conv_c];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_gn.as_mut_ptr() as *mut u8, got_gn.len() * 4) }, d_gn_out.ptr).unwrap();
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_s_rb.as_mut_ptr() as *mut u8, got_s_rb.len() * 4) }, d_s.ptr).unwrap();
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_c_rb.as_mut_ptr() as *mut u8, got_c_rb.len() * 4) }, d_conv_st.ptr).unwrap();
+
+        // Exact FP32 CPU reference
+        let mut ref_conv = init_conv.clone();
+        let mut ref_s = init_state.clone();
+        let mut ref_conv_after_keep = Vec::new();
+        let mut ref_s_after_keep = Vec::new();
+        let mut ref_gn = vec![0.0f32; b * h * sv];
+
+        for t in 0..b {
+            let mut mixed = vec![0.0f32; conv_c];
+            for c in 0..conv_c {
+                let x = if c < d_q {
+                    q_raw[t * d_q + c]
+                } else if c < d_q + d_k {
+                    k_raw[t * d_k + (c - d_q)]
+                } else {
+                    v_raw[t * d_v + (c - d_q - d_k)]
+                };
+                let h0 = ref_conv[c];
+                let h1 = ref_conv[conv_c + c];
+                let h2 = ref_conv[2 * conv_c + c];
+                let y = conv_w[c * 4] * h0 + conv_w[c * 4 + 1] * h1 + conv_w[c * 4 + 2] * h2 + conv_w[c * 4 + 3] * x;
+                mixed[c] = silu(y);
+                ref_conv[c] = h1;
+                ref_conv[conv_c + c] = h2;
+                ref_conv[2 * conv_c + c] = x;
+            }
+            for hi in 0..h {
+                let a_in = alpha_raw[t * h + hi] + ssm_dt[hi];
+                let sp = if a_in > 20.0 { a_in } else { a_in.exp().ln_1p() };
+                let g_log0 = (sp * ssm_a[hi]).clamp(decay_min, 0.0);
+                let g_val0 = g_log0.exp();
+                for u in 0..r {
+                    let k_sl = &mixed[d_q + (u * h + hi) * sk..d_q + (u * h + hi + 1) * sk];
+                    let v_sl = &mixed[d_q + d_k + (u * h + hi) * sv..d_q + d_k + (u * h + hi + 1) * sv];
+                    let k_scale = 1.0f32 / (k_sl.iter().map(|v| v * v).sum::<f32>() + 1e-6f32).sqrt();
+                    let beta = sig(beta_raw[(t * r + u) * h + hi]);
+                    let g_u = if u == 0 { g_val0 } else { 1.0f32 };
+                    for col in 0..sv {
+                        let st = &mut ref_s[(hi * sv + col) * sk..(hi * sv + col + 1) * sk];
+                        let kv: f32 = st.iter().zip(k_sl.iter()).map(|(&sv_i, &ki)| sv_i * ki * k_scale).sum();
+                        let delta = (v_sl[col] - g_u * kv) * beta;
+                        for i in 0..sk {
+                            st[i] = g_u * st[i] + (k_sl[i] * k_scale) * delta;
+                        }
+                    }
+                }
+                let q_sl = &mixed[hi * sk..(hi + 1) * sk];
+                let q_scale = 1.0f32 / (q_sl.iter().map(|v| v * v).sum::<f32>() + 1e-6f32).sqrt();
+                let mut gated = vec![0.0f32; sv];
+                for col in 0..sv {
+                    let st = &ref_s[(hi * sv + col) * sk..(hi * sv + col + 1) * sk];
+                    let dot: f32 = st.iter().zip(q_sl.iter()).map(|(&sv_i, &qi)| sv_i * qi * q_scale).sum();
+                    let raw_o = dot / (sk as f32).sqrt();
+                    gated[col] = raw_o * silu(gate_raw[(t * h + hi) * sv + col]);
+                }
+                let inv_rms = 1.0f32 / (gated.iter().map(|v| v * v).sum::<f32>() / sv as f32 + eps).sqrt();
+                for col in 0..sv {
+                    ref_gn[(t * h + hi) * sv + col] = gated[col] * inv_rms * ssm_norm[hi * sv + col];
+                }
+            }
+            if t + 1 == n_keep {
+                ref_conv_after_keep = ref_conv.clone();
+                ref_s_after_keep = ref_s.clone();
+            }
+        }
+
+        let err_gn = ref_gn.iter().zip(got_gn.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err_s = ref_s_after_keep.iter().zip(got_s_rb.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err_c = ref_conv_after_keep.iter().zip(got_c_rb.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("  [NemoChonk GDP R=3 H=24 Sk=128 Sv=64 + Rollback] out_err={err_gn:.2e} | state_rb_err={err_s:.2e} | conv_rb_err={err_c:.2e}");
+        assert!(err_gn < 2e-4 && err_s < 1e-5 && err_c < 1e-6, "GDP mismatch: out={err_gn} s={err_s} c={err_c}");
+    }
+
+    // 3. Batched Ungated MXFP4 MoE (latent=768 -> effn=4096 -> latent=768, clamped ReLU^2 limit=16)
+    {
+        let latent = 768usize;
+        let effn = 4096usize;
+        let b = 3usize;
+        let nj = 4usize;
+        let limit = 16.0f32;
+        let x: Vec<f32> = (0..b * latent).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+        let u_rb = GgmlType::MXFP4.row_bytes(latent);
+        let d_rb = GgmlType::MXFP4.row_bytes(effn);
+        let mut d_u = Vec::new();
+        let mut d_d = Vec::new();
+        let mut r_u = Vec::new();
+        let mut r_d = Vec::new();
+        let mut u_args = NemoMoeUpArgs16 { up: [0; 16], tok_bi: [0; 16], n_jobs: nj as i32, _pad: 0 };
+        let mut d_args = NemoMoeDownArgs16 { down: [0; 16], weight: [0.0; 16], tok_bi: [0; 16], n_jobs: nj as i32, batch_b: b as i32 };
+        for j in 0..nj {
+            let mut mu = Vec::with_capacity(effn * u_rb);
+            for _ in 0..effn { mu.extend_from_slice(&make_random_quant_row(GgmlType::MXFP4, latent, &mut seed)); }
+            let mut md = Vec::with_capacity(latent * d_rb);
+            for _ in 0..latent { md.extend_from_slice(&make_random_quant_row(GgmlType::MXFP4, effn, &mut seed)); }
+            let bu = GpuBuf::from_bytes(&cuda, &mu).unwrap();
+            let bd = GpuBuf::from_bytes(&cuda, &md).unwrap();
+            u_args.up[j] = bu.ptr;
+            u_args.tok_bi[j] = (j % b) as i32;
+            d_args.down[j] = bd.ptr;
+            d_args.tok_bi[j] = (j % b) as i32;
+            d_args.weight[j] = 0.3 + 0.15 * j as f32;
+            d_u.push(bu);
+            d_d.push(bd);
+            r_u.push(mu);
+            r_d.push(md);
+        }
+        let d_x = GpuBuf::from_f32(&cuda, &x).unwrap();
+        let d_mid = GpuBuf::alloc(&cuda, nj * effn * 4).unwrap();
+        let d_acc = GpuBuf::alloc(&cuda, b * latent * 4).unwrap();
+        cuda.memset_zero(d_acc.ptr, d_acc.bytes).unwrap();
+        kernels.nc_moe_up_act_mxfp4(&cuda, u_args, d_x.ptr, d_mid.ptr, effn as i32, latent as i32, limit, stream).unwrap();
+        kernels.nc_moe_down_add_mxfp4(&cuda, d_args, d_mid.ptr, d_acc.ptr, latent as i32, effn as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got = vec![0.0f32; b * latent];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) }, d_acc.ptr).unwrap();
+
+        let mut yref = vec![0.0f32; b * latent];
+        let mut wt_u = vec![0.0f32; latent];
+        let mut wt_d = vec![0.0f32; effn];
+        for j in 0..nj {
+            let bi = u_args.tok_bi[j] as usize;
+            let xv = &x[bi * latent..(bi + 1) * latent];
+            let mut mid = vec![0.0f32; effn];
+            for row in 0..effn {
+                dequantize_row(GgmlType::MXFP4, &r_u[j][row * u_rb..(row + 1) * u_rb], &mut wt_u);
+                let dot: f32 = wt_u.iter().zip(xv.iter()).map(|(a, b)| a * b).sum();
+                mid[row] = clamped_relu2_scalar(dot, limit);
+            }
+            for row in 0..latent {
+                dequantize_row(GgmlType::MXFP4, &r_d[j][row * d_rb..(row + 1) * d_rb], &mut wt_d);
+                let dot: f32 = wt_d.iter().zip(mid.iter()).map(|(a, b)| a * b).sum();
+                yref[bi * latent + row] += d_args.weight[j] * dot;
+            }
+        }
+        let mr = yref.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-4);
+        let me = yref.iter().zip(got.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let rel = me / mr;
+        eprintln!("  [NemoChonk MXFP4 LatentMoE 768->4096->768 B={b}] rel_err={rel:.2e}");
+        assert!(rel < 1e-4, "MXFP4 LatentMoE mismatch: rel={rel}");
+    }
+
+    // 4. DSA LayerNorm + Lightning Indexer Scoring + Top-K Sparse MQA
+    {
+        let h_idx = 4usize;
+        let d_idx = 128usize;
+        let h_q = 16usize;
+        let h_kv = 1usize;
+        let hd = 256usize;
+        let max_seq = 64usize;
+        let start_pos = 24usize;
+        let b = 3usize;
+        let top_k = 12usize;
+        let norm_eps = 1e-6f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let iw_scale = 1.0f32 / ((h_idx * d_idx) as f32).sqrt();
+
+        // Test LayerNorm + idx_k_cache append
+        let ik_in: Vec<f32> = (0..b * d_idx).map(|_| 0.5 * pseudo_rng(&mut seed)).collect();
+        let kn_w: Vec<f32> = (0..d_idx).map(|_| 0.8 + 0.3 * pseudo_rng(&mut seed)).collect();
+        let kn_b: Vec<f32> = (0..d_idx).map(|_| 0.1 * pseudo_rng(&mut seed)).collect();
+        let mut ik_cache_init = vec![0u16; max_seq * d_idx];
+        for i in 0..start_pos * d_idx {
+            ik_cache_init[i] = f32_to_f16(0.4 * pseudo_rng(&mut seed));
+        }
+        let iq: Vec<f32> = (0..b * h_idx * d_idx).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+        let iw: Vec<f32> = (0..b * h_idx).map(|_| 0.3 + 0.4 * pseudo_rng(&mut seed)).collect();
+
+        let d_ik_in = GpuBuf::from_f32(&cuda, &ik_in).unwrap();
+        let d_kn_w = GpuBuf::from_f32(&cuda, &kn_w).unwrap();
+        let d_kn_b = GpuBuf::from_f32(&cuda, &kn_b).unwrap();
+        let d_ik_cache = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(ik_cache_init.as_ptr() as *const u8, ik_cache_init.len() * 2) }).unwrap();
+        let d_iq = GpuBuf::from_f32(&cuda, &iq).unwrap();
+        let d_iw = GpuBuf::from_f32(&cuda, &iw).unwrap();
+        let score_stride = start_pos + b;
+        let d_scores = GpuBuf::alloc(&cuda, b * score_stride * 4).unwrap();
+
+        kernels.nc_layer_norm_q8_1(&cuda, d_ik_in.ptr, d_kn_w.ptr, d_kn_b.ptr, 0, 0, d_ik_cache.ptr, d_idx as i32, norm_eps, start_pos as i32, 0, max_seq as i32, b as i32, stream).unwrap();
+        kernels.nc_dsa_indexer_scores(&cuda, d_iq.ptr, d_iw.ptr, d_ik_cache.ptr, d_scores.ptr, h_idx as i32, d_idx as i32, start_pos as i32, score_stride as i32, iw_scale, b as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got_scores = vec![0.0f32; b * score_stride];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_scores.as_mut_ptr() as *mut u8, got_scores.len() * 4) }, d_scores.ptr).unwrap();
+
+        // CPU ref for LayerNorm + Indexer scores
+        let mut ik_ref = ik_cache_init.clone();
+        for bi in 0..b {
+            let row = &ik_in[bi * d_idx..(bi + 1) * d_idx];
+            let mean = row.iter().sum::<f32>() / d_idx as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d_idx as f32;
+            let inv = 1.0f32 / (var + norm_eps).sqrt();
+            for d in 0..d_idx {
+                ik_ref[(start_pos + bi) * d_idx + d] = f32_to_f16((row[d] - mean) * inv * kn_w[d] + kn_b[d]);
+            }
+        }
+        let mut max_sc_err = 0.0f32;
+        let mut topk_idx = vec![-1i32; b * top_k];
+        for bi in 0..b {
+            let cur_pos = start_pos + bi;
+            let mut pairs = Vec::new();
+            for t in 0..score_stride {
+                let ref_s = if t > cur_pos {
+                    -1e30f32
+                } else {
+                    let mut tot = 0.0f32;
+                    for ih in 0..h_idx {
+                        let qh = &iq[(bi * h_idx + ih) * d_idx..(bi * h_idx + ih + 1) * d_idx];
+                        let mut dot = 0.0f32;
+                        for d in 0..d_idx {
+                            dot += qh[d] * f16_to_f32(ik_ref[t * d_idx + d]);
+                        }
+                        if dot > 0.0 {
+                            tot += iw[bi * h_idx + ih] * iw_scale * dot;
+                        }
+                    }
+                    tot
+                };
+                if t <= cur_pos {
+                    max_sc_err = max_sc_err.max((ref_s - got_scores[bi * score_stride + t]).abs());
+                    pairs.push((t as i32, ref_s));
+                } else {
+                    assert!(got_scores[bi * score_stride + t] < -1e20);
+                }
+            }
+            pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            for j in 0..top_k {
+                topk_idx[bi * top_k + j] = pairs[j].0;
+            }
+        }
+
+        // Sparse MQA over selected top-K positions
+        let q_mqa: Vec<f32> = (0..b * h_q * hd).map(|_| 0.4 * pseudo_rng(&mut seed)).collect();
+        let kc_mqa: Vec<u16> = (0..max_seq * h_kv * hd).map(|_| f32_to_f16(0.3 * pseudo_rng(&mut seed))).collect();
+        let vc_mqa: Vec<u16> = (0..max_seq * h_kv * hd).map(|_| f32_to_f16(0.3 * pseudo_rng(&mut seed))).collect();
+        let d_q_mqa = GpuBuf::from_f32(&cuda, &q_mqa).unwrap();
+        let d_kc_mqa = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(kc_mqa.as_ptr() as *const u8, kc_mqa.len() * 2) }).unwrap();
+        let d_vc_mqa = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(vc_mqa.as_ptr() as *const u8, vc_mqa.len() * 2) }).unwrap();
+        let d_tk = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(topk_idx.as_ptr() as *const u8, topk_idx.len() * 4) }).unwrap();
+        let d_mqa_out = GpuBuf::alloc(&cuda, b * h_q * hd * 4).unwrap();
+
+        kernels.nc_dsa_sparse_mqa_f16(&cuda, d_q_mqa.ptr, d_kc_mqa.ptr, d_vc_mqa.ptr, d_tk.ptr, d_mqa_out.ptr, 0, h_q as i32, h_kv as i32, hd as i32, top_k as i32, top_k as i32, scale, b as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got_mqa = vec![0.0f32; b * h_q * hd];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_mqa.as_mut_ptr() as *mut u8, got_mqa.len() * 4) }, d_mqa_out.ptr).unwrap();
+
+        let mut max_mqa_err = 0.0f32;
+        for bi in 0..b {
+            let sel = &topk_idx[bi * top_k..(bi + 1) * top_k];
+            for qh in 0..h_q {
+                let qv = &q_mqa[(bi * h_q + qh) * hd..(bi * h_q + qh + 1) * hd];
+                let mut scores = vec![0.0f32; top_k];
+                let mut ms = f32::NEG_INFINITY;
+                for j in 0..top_k {
+                    let t = sel[j] as usize;
+                    let mut dot = 0.0f32;
+                    for d in 0..hd { dot += qv[d] * f16_to_f32(kc_mqa[t * hd + d]); }
+                    scores[j] = dot * scale;
+                    ms = ms.max(scores[j]);
+                }
+                let mut lsum = 0.0f32;
+                for s in &mut scores { *s = (*s - ms).exp(); lsum += *s; }
+                for d in 0..hd {
+                    let mut acc = 0.0f32;
+                    for j in 0..top_k {
+                        let t = sel[j] as usize;
+                        acc += (scores[j] / lsum) * f16_to_f32(vc_mqa[t * hd + d]);
+                    }
+                    max_mqa_err = max_mqa_err.max((acc - got_mqa[(bi * h_q + qh) * hd + d]).abs());
+                }
+            }
+        }
+        eprintln!("  [NemoChonk DSA Indexer+SparseMQA H=16/1 HD=256 K={top_k}] idx_err={max_sc_err:.2e} | mqa_err={max_mqa_err:.2e}");
+        assert!(max_sc_err < 2e-3 && max_mqa_err < 1e-4, "DSA mismatch: idx={max_sc_err} mqa={max_mqa_err}");
+    }
+
+    // 5. NemoChonk Sigmoid Top-K Routing ("score" and "logit" bias spaces + 3.16 scaling)
+    {
+        let logits = vec![-2.0f32, 0.5, 1.5, -0.5, 2.0, 0.0];
+        let bias = vec![0.9f32, 0.0, 0.0, 0.0, -0.5, 0.0];
+        // "score" space: sigmoid(-2.0)+0.9 = 0.1192+0.9 = 1.0192 (highest!), sigmoid(1.5)=0.8176 (2nd!)
+        let r_score = route_nemochonk_topk(&logits, &bias, 6, 2, 1, false, true, 3.16);
+        assert!(r_score.contains_key(&0) && r_score.contains_key(&2), "score-space routing wrong: {r_score:?}");
+        let wsum: f32 = r_score.values().flat_map(|v| v.iter().map(|&(_, w)| w)).sum();
+        assert!((wsum - 3.16).abs() < 1e-4, "normalized scale mismatch: {wsum}");
+
+        // "logit" space: logits[2]=1.5, logits[4]-0.5=1.5 -> top-2 are 2 and 4!
+        let r_logit = route_nemochonk_topk(&logits, &bias, 6, 2, 1, true, true, 3.16);
+        assert!(r_logit.contains_key(&2) && r_logit.contains_key(&4), "logit-space routing wrong: {r_logit:?}");
+        eprintln!("  [NemoChonk Routing score/logit] OK (sum={wsum:.4})");
+    }
+}
+
+#[test]
+fn test_server_json_streaming_and_chat_format() {
+    use crate::server::{JsonValue, ReasoningFormat, ReasoningSplitter, StopFilter, Utf8Streamer, json_quote};
+    use crate::tokenizer::{ChatMessage, Tokenizer};
+
+    // 1. JSON parser & escaping roundtrip (including UTF-16 surrogate pairs for emojis!)
+    let raw = r#"{"model":"nemochonk","temperature":0.75,"max_tokens":512,"stream":true,"stop":["\nUser:","END"],"messages":[{"role":"system","content":"You are \"Lumi\" \uD83D\uDE80\nLine2"},{"role":"user","content":[{"type":"text","text":"Hi "},{"type":"text","text":"there!"}]}]}"#;
+    let parsed = JsonValue::parse(raw).expect("JSON parse failed");
+    assert_eq!(parsed.get("model").and_then(|v| v.as_str()), Some("nemochonk"));
+    assert!((parsed.get("temperature").and_then(|v| v.as_f64()).unwrap() - 0.75).abs() < 1e-6);
+    assert_eq!(parsed.get("max_tokens").and_then(|v| v.as_i64()), Some(512));
+    assert_eq!(parsed.get("stream").and_then(|v| v.as_bool()), Some(true));
+    let sys_msg = parsed.get("messages").unwrap().as_array().unwrap()[0]
+        .get("content").unwrap().as_str().unwrap();
+    assert_eq!(sys_msg, "You are \"Lumi\" \u{1F680}\nLine2");
+    let quoted = json_quote(sys_msg);
+    let rt = JsonValue::parse(&quoted).expect("roundtrip parse failed");
+    assert_eq!(rt.as_str(), Some(sys_msg));
+
+    // 2. Streaming StopFilter across split token chunks + UTF-8 multi-byte safety
+    let mut sf = StopFilter::new(vec!["\nUser:".to_string(), "STOP!".to_string()]);
+    let mut out = String::new();
+    let chunks = ["Hello ", "world 🌍", "\nUs", "er: ignored"];
+    let mut stopped = false;
+    for ch in chunks {
+        let (safe, hit) = sf.push(ch);
+        out.push_str(&safe);
+        if hit {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "StopFilter should have matched \\nUser:");
+    assert_eq!(out, "Hello world 🌍");
+
+    let mut sf2 = StopFilter::new(vec!["XYZ".to_string()]);
+    let (a, h1) = sf2.push("abcXY");
+    assert!(!h1);
+    let mut out2 = a;
+    out2.push_str(&sf2.finish());
+    assert_eq!(out2, "abcXY");
+
+    // 3. Streaming ReasoningSplitter ([THINK]...[/THINK] split mid-tag!)
+    let mut rs = ReasoningSplitter::new(ReasoningFormat::Auto, None);
+    let mut r_acc = String::new();
+    let mut c_acc = String::new();
+    for piece in ["[TH", "INK]Step 1", " -> 2[/TH", "INK]Final ", "answer!"] {
+        let (r, c) = rs.push(piece);
+        r_acc.push_str(&r);
+        c_acc.push_str(&c);
+    }
+    let (rf, cf) = rs.finish();
+    r_acc.push_str(&rf);
+    c_acc.push_str(&cf);
+    assert_eq!(r_acc, "Step 1 -> 2");
+    assert_eq!(c_acc, "Final answer!");
+
+    // Plain content with no think block
+    let mut rs_plain = ReasoningSplitter::new(ReasoningFormat::Auto, None);
+    let (r0, c0) = rs_plain.push("Hello!");
+    let (r1, c1) = rs_plain.finish();
+    assert_eq!(format!("{r0}{r1}"), "");
+    assert_eq!(format!("{c0}{c1}"), "Hello!");
+
+    // Incremental UTF-8 streamer splitting a 4-byte emoji byte-by-byte
+    let mut u8s = Utf8Streamer::new();
+    let emoji = "🚀".as_bytes();
+    let mut rebuilt = String::new();
+    for &b in emoji {
+        rebuilt.push_str(&u8s.push_bytes(&[b]));
+    }
+    rebuilt.push_str(&u8s.finish());
+    assert_eq!(rebuilt, "🚀");
+
+    // 4. NemoChonk multi-turn Mistral v15 chat template (merged system + reasoning + assistant prefill)
+    let tkr = Tokenizer::dummy_for_arch("nemochonk");
+    let msgs = vec![
+        ChatMessage { role: "system".into(), content: "Sys1".into(), reasoning_content: None },
+        ChatMessage { role: "system".into(), content: "Sys2".into(), reasoning_content: None },
+        ChatMessage { role: "user".into(), content: "Hi".into(), reasoning_content: None },
+        ChatMessage { role: "assistant".into(), content: "Hello!".into(), reasoning_content: Some("greet".into()) },
+        ChatMessage { role: "user".into(), content: "Next".into(), reasoning_content: None },
+        ChatMessage { role: "assistant".into(), content: "Sure,".into(), reasoning_content: None },
+    ];
+    let formatted = tkr.format_messages(&msgs, None, Some("high"));
+    assert_eq!(
+        formatted,
+        "[SYSTEM_PROMPT]Sys1\n\nSys2[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]greet[/THINK]Hello!</s>[INST]Next[/INST]Sure,"
+    );
 }

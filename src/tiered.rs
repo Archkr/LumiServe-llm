@@ -418,6 +418,104 @@ impl Drop for DirectNvmeReader {
     }
 }
 
+/// Multi-shard Direct I/O NVMe reader for split GGUF files (`*-00001-of-0000N.gguf`).
+/// Holds one `DirectNvmeReader` per shard and overlaps async waves concurrently across shards!
+#[derive(Clone, Copy)]
+pub struct ShardDirectReadRaw {
+    pub shard_idx: u16,
+    pub req: DirectReadRaw,
+}
+
+pub struct MultiShardNvmeReader {
+    readers: Vec<DirectNvmeReader>,
+    in_flight_shards: Vec<usize>,
+}
+
+impl MultiShardNvmeReader {
+    pub fn open_all(paths: &[std::path::PathBuf], max_read_bytes: usize) -> Result<Self, String> {
+        let mut readers = Vec::with_capacity(paths.len());
+        for p in paths {
+            readers.push(DirectNvmeReader::open(p.as_path(), max_read_bytes)?);
+        }
+        Ok(Self {
+            readers,
+            in_flight_shards: Vec::with_capacity(paths.len()),
+        })
+    }
+
+    #[inline]
+    pub fn shard_mut(&mut self, shard_idx: u16) -> &mut DirectNvmeReader {
+        &mut self.readers[shard_idx as usize]
+    }
+
+    pub fn stream_file_to_gpu(
+        &mut self,
+        ctx: &CudaContext,
+        shard_idx: u16,
+        file_offset: u64,
+        nbytes: usize,
+        stage: &mut AlignedLoadBuf,
+    ) -> Result<crate::cuda::GpuBuf, String> {
+        self.readers[shard_idx as usize].stream_file_to_gpu(ctx, file_offset, nbytes, stage)
+    }
+
+    pub fn read_exact_bytes(
+        &mut self,
+        shard_idx: u16,
+        file_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<u64, String> {
+        let mut req = [DirectReadReq { file_offset, dst }];
+        self.readers[shard_idx as usize].read_batch(&mut req)
+    }
+
+    /// Submit up to `MAX_QD` requests per shard concurrently and return head-skip offsets in input order.
+    pub fn submit_direct_wave(&mut self, reqs: &[ShardDirectReadRaw]) -> Result<Vec<u16>, String> {
+        debug_assert!(self.in_flight_shards.is_empty(), "Previous multi-shard wave was not finished");
+        let n_shards = self.readers.len();
+        let mut skips = vec![0u16; reqs.len()];
+        if reqs.is_empty() {
+            return Ok(skips);
+        }
+        if n_shards == 1 {
+            let raw: Vec<DirectReadRaw> = reqs.iter().map(|r| r.req).collect();
+            let (n_sub, s) = self.readers[0].submit_direct_wave(&raw)?;
+            debug_assert_eq!(n_sub, raw.len());
+            skips[..n_sub].copy_from_slice(&s[..n_sub]);
+            self.in_flight_shards.push(0);
+            return Ok(skips);
+        }
+        let mut per_shard: Vec<(Vec<usize>, Vec<DirectReadRaw>)> = (0..n_shards)
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect();
+        for (i, r) in reqs.iter().enumerate() {
+            let si = r.shard_idx as usize;
+            per_shard[si].0.push(i);
+            per_shard[si].1.push(r.req);
+        }
+        for (si, (orig_idx, raw)) in per_shard.into_iter().enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            let (n_sub, s) = self.readers[si].submit_direct_wave(&raw)?;
+            debug_assert_eq!(n_sub, raw.len());
+            for (k, &oi) in orig_idx.iter().enumerate() {
+                skips[oi] = s[k];
+            }
+            self.in_flight_shards.push(si);
+        }
+        Ok(skips)
+    }
+
+    pub fn finish_direct_wave(&mut self) -> Result<u64, String> {
+        let mut total = 0u64;
+        for si in self.in_flight_shards.drain(..) {
+            total += self.readers[si].finish_direct_wave()?;
+        }
+        Ok(total)
+    }
+}
+
 // ============================================================================
 // Unified Expert Key & Layout: packs [gate | up | down] contiguously in 1 slab!
 // ============================================================================

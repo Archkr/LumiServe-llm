@@ -75,7 +75,7 @@ fn compile_with_nvrtc(
         let opt_fast = CString::new("--use_fast_math").unwrap();
         let opts = [opt_arch.as_ptr(), opt_fast.as_ptr()];
 
-        for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu"] {
+        for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu", "nemochonk.cu"] {
             let src_path = kernels_dir.join(cu_name);
             if !src_path.exists() {
                 continue;
@@ -129,6 +129,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/ops.cu");
     println!("cargo:rerun-if-changed=kernels/attention.cu");
     println!("cargo:rerun-if-changed=kernels/qwen4.cu");
+    println!("cargo:rerun-if-changed=kernels/nemochonk.cu");
     println!("cargo:rerun-if-changed=build.rs");
 
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -237,7 +238,7 @@ fn main() {
 
     let arch_flag = format!("-arch={cuda_arch}");
 
-    for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu"] {
+    for cu_name in &["quant_gemv.cu", "ops.cu", "attention.cu", "qwen4.cu", "nemochonk.cu"] {
         let src = kernels_dir.join(cu_name);
         if !src.exists() {
             continue;

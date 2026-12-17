@@ -4,10 +4,12 @@ mod dflash2;
 mod gguf;
 mod gpu_ops;
 mod model;
+mod nemochonk;
 mod profiler;
 mod quant;
 mod qwen4;
 mod sampler;
+mod server;
 mod spec;
 mod tiered;
 mod tokenizer;
@@ -88,6 +90,7 @@ fn print_usage() {
         r#"ferrous-llm — From-scratch Rust + sm_86 CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
 
 USAGE:
+  ferrous-llm serve   --model <file.gguf> [OPTIONS]   # OpenAI-compatible HTTP/SSE server (Lumiverse / SillyTavern)
   ferrous-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
   ferrous-llm run     --model <file.gguf> [OPTIONS]
   ferrous-llm bench   --model <file.gguf> [OPTIONS]
@@ -98,7 +101,10 @@ OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
   --prompt <TEXT>       Input prompt text
   --chat                Wrap prompt in architecture chat template
-  --max-tokens <N>      Tokens to generate (default: 128)
+  --host <ADDR>         Bind address for `serve` (default: 127.0.0.1)
+  --port <N>            TCP port for `serve` (default: 8080)
+  --reasoning-format <M> Reasoning extraction for `serve`: auto | none (default: auto)
+  --max-tokens <N>      Tokens to generate (default: 128, chat: 512, serve: 2048)
   --ctx <N>             Max context / KV cache length (default: 2048)
   --temp <F>            Sampling temperature (0.0 = greedy, default: 0.0)
   --top-k <N>           Top-K sampling (default: 40)
@@ -143,6 +149,9 @@ struct CliArgs {
     cpu_only: bool,
     think: Option<bool>,
     preload: bool,
+    host: String,
+    port: u16,
+    reasoning_format: server::ReasoningFormat,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -158,16 +167,17 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     let is_chat_cmd = cmd == "chat";
+    let is_serve_cmd = cmd == "serve";
     let mut cli = CliArgs {
         cmd,
         model: String::new(),
         prompt: "Explain in 3 concise sentences how Mixture-of-Experts language models achieve fast inference.".to_string(),
         chat: is_chat_cmd,
-        max_tokens: if is_chat_cmd { 512 } else { 128 },
+        max_tokens: if is_serve_cmd { 2048 } else if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
-        temp: if is_chat_cmd { 0.7 } else { 0.0 },
+        temp: if is_chat_cmd || is_serve_cmd { 0.7 } else { 0.0 },
         top_k: 40,
-        top_p: 0.9,
+        top_p: if is_serve_cmd { 0.95 } else { 0.9 },
         repeat_penalty: if is_chat_cmd { 1.08 } else { 1.0 },
         seed: 42,
         vram_mb: 0,
@@ -181,6 +191,9 @@ fn parse_args() -> Result<CliArgs, String> {
         cpu_only: false,
         think: None,
         preload: true,
+        host: "127.0.0.1".to_string(),
+        port: 8080,
+        reasoning_format: server::ReasoningFormat::Auto,
     };
 
     let mut temp_explicit = false;
@@ -216,6 +229,17 @@ fn parse_args() -> Result<CliArgs, String> {
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
             "--no-preload" => { cli.preload = false; i += 1; }
+            "--host" => { cli.host = next(i)?; i += 2; }
+            "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
+            "--reasoning-format" => {
+                let v = next(i)?;
+                cli.reasoning_format = match v.to_ascii_lowercase().as_str() {
+                    "auto" | "deepseek" | "mistral" => server::ReasoningFormat::Auto,
+                    "none" | "off" => server::ReasoningFormat::None,
+                    other => return Err(format!("Unknown --reasoning-format '{other}' (expected auto|none)")),
+                };
+                i += 2;
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -234,8 +258,41 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(cli)
 }
 
+fn derive_model_id(model_path: &str) -> String {
+    let stem = std::path::Path::new(model_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ferrous-model");
+    // Strip split suffix like "-00001-of-00002" for cleaner UI display
+    if let Some(pos) = stem.rfind("-of-") {
+        let prefix = &stem[..pos];
+        if let Some(dash) = prefix.rfind('-') {
+            if prefix[dash + 1..].chars().all(|c| c.is_ascii_digit())
+                && stem[pos + 4..].chars().all(|c| c.is_ascii_digit())
+            {
+                return prefix[..dash].to_string();
+            }
+        }
+    }
+    stem.to_string()
+}
+
+fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: SpecMode) -> server::ServerConfig {
+    server::ServerConfig {
+        host: cli.host.clone(),
+        port: cli.port,
+        model_id: derive_model_id(&cli.model),
+        model_path: cli.model.clone(),
+        default_max_tokens: cli.max_tokens,
+        default_sampler: sampler_cfg,
+        default_think: cli.think,
+        spec_mode,
+        reasoning_format: cli.reasoning_format,
+    }
+}
+
 fn cmd_info(model_path: &str) -> Result<(), String> {
-    let g = GgufFile::open(model_path)?;
+    let g = GgufFile::open_all_splits(model_path)?;
     let total_tensor_bytes: usize = g.tensors.values().map(|t| t.nbytes).sum();
     let mut by_type = std::collections::BTreeMap::<&str, (usize, usize)>::new();
     for t in g.tensors.values() {
@@ -243,8 +300,8 @@ fn cmd_info(model_path: &str) -> Result<(), String> {
         e.0 += 1;
         e.1 += t.nbytes;
     }
-    println!("GGUF File    : {}", model_path);
-    println!("Version      : v{} | Arch: {} | Tensors: {} | File: {:.2} GB", g.version, g.arch(), g.tensors.len(), g.mmap.len() as f64 / 1e9);
+    println!("GGUF File    : {} ({} shard{})", model_path, g.shard_paths.len(), if g.shard_paths.len() == 1 { "" } else { "s" });
+    println!("Version      : v{} | Arch: {} | Tensors: {} | Shard0: {:.2} GB", g.version, g.arch(), g.tensors.len(), g.mmap.len() as f64 / 1e9);
     println!("Tensor Data  : {:.2} GB (alignment={})", total_tensor_bytes as f64 / 1e9, g.alignment);
     println!("Quant Types  :");
     for (k, (cnt, bytes)) in by_type {
@@ -322,6 +379,10 @@ fn run_main() -> Result<(), String> {
             seed: cli.seed,
         };
         match cli.cmd.as_str() {
+            "serve" => {
+                let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+                return server::run_server(server::ServeEngine::Qwen4(Box::new(q4)), scfg);
+            }
             "run" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut printer = StreamPrinter::new();
@@ -434,6 +495,154 @@ fn run_main() -> Result<(), String> {
         }
     }
 
+    if peek_arch == "nemochonk" {
+        let t_opts = LoadOptions {
+            max_ctx: cli.ctx,
+            vram_budget_mb: cli.vram_mb,
+            ram_cache_mb: cli.ram_mb,
+            cpu_threads: cli.threads,
+            max_batch: (cli.spec_k + 2).max(if cli.cmd == "serve" { 16 } else { 8 }),
+            force_cpu_only: cli.cpu_only,
+            preload: cli.preload,
+        };
+        let mut nc = nemochonk::NemoChonkModel::load(
+            &cli.model,
+            matches!(spec_mode, SpecMode::Mtp { .. }),
+            Arc::clone(&cuda),
+            Arc::clone(&kernels),
+            &t_opts,
+        )?;
+        let formatted = if cli.chat {
+            nc.tokenizer.format_chat_ex(&cli.prompt, None, cli.think)
+        } else {
+            cli.prompt.clone()
+        };
+        let prompt_tokens = nc.tokenizer.encode(&formatted, None);
+        let sampler_cfg = SamplerConfig {
+            temperature: cli.temp,
+            top_k: cli.top_k,
+            top_p: cli.top_p,
+            repeat_penalty: cli.repeat_penalty,
+            repeat_last_n: 64,
+            seed: cli.seed,
+        };
+        match cli.cmd.as_str() {
+            "serve" => {
+                let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+                return server::run_server(server::ServeEngine::NemoChonk(Box::new(nc)), scfg);
+            }
+            "run" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut printer = StreamPrinter::new();
+                let (_toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |tok, tkr| {
+                    printer.push_token(tok, tkr);
+                })?;
+                printer.finish();
+                stats.print_summary(false);
+                return Ok(());
+            }
+            "profile" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let (toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                println!("{}", nc.tokenizer.decode(&toks));
+                stats.print_summary(true);
+                return Ok(());
+            }
+            "bench" => {
+                let runs = cli.runs.max(1);
+                let mut best_tps = 0.0f64;
+                let mut sum_tps = 0.0f64;
+                let mut last_stats = None;
+                let mut sample_out = String::new();
+                for r in 0..runs {
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    let (toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                    let tps = stats.decode_tps();
+                    if tps > best_tps { best_tps = tps; }
+                    sum_tps += tps;
+                    eprintln!(
+                        "[bench run {}/{}] TTFT: {:.0} ms ({:.1} T/s) | decode: {:.2} T/s (cold1-5: {:.2} | steady: {:.2}) | VRAM: {:.1}% | RAM: {:.1}% | NVMe: {:.1}%",
+                        r + 1, runs, stats.ttft_ms, stats.prompt_tps(), tps, stats.first5_tps(), stats.steady_tps(),
+                        stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                    );
+                    if r == runs - 1 {
+                        sample_out = nc.tokenizer.decode(&toks);
+                    }
+                    last_stats = Some(stats);
+                }
+                println!("\n--- Sample Output ---\n{sample_out}\n---------------------");
+                if let Some(st) = last_stats {
+                    st.print_summary(true);
+                    eprintln!("Bench Summary ({runs} runs): avg={:.2} T/s | peak={:.2} T/s", sum_tps / runs as f64, best_tps);
+                }
+                return Ok(());
+            }
+            "chat" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut think_opt = cli.think;
+                let mut last_stats: Option<RunStats> = None;
+                let stdin = io::stdin();
+                eprintln!("\n=== ferrous-llm NemoChonk Interactive Chat (live streaming) ===");
+                eprintln!("Commands: /think (toggle high/low reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
+                loop {
+                    print!("You> ");
+                    let _ = io::stdout().flush();
+                    let mut line = String::new();
+                    if stdin.lock().read_line(&mut line).map_err(|e| format!("stdin error: {e}"))? == 0 { break; }
+                    let msg = line.trim();
+                    if msg.is_empty() { continue; }
+                    if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
+                    if msg == "/think" {
+                        let cur = think_opt.unwrap_or(false);
+                        think_opt = Some(!cur);
+                        eprintln!("[chat] Reasoning effort: {}", if !cur { "HIGH" } else { "LOW" });
+                        continue;
+                    }
+                    if msg == "/clear" || msg == "/reset" {
+                        nc.reset_cache()?;
+                        eprintln!("[chat] Context cleared (VRAM/RAM hot-expert caches kept warm!).\n");
+                        continue;
+                    }
+                    if msg == "/stats" {
+                        if let Some(ref st) = last_stats {
+                            st.print_summary(true);
+                        } else {
+                            eprintln!("[chat] No turns run yet.");
+                        }
+                        continue;
+                    }
+                    let txt = nc.tokenizer.format_chat_ex(msg, None, think_opt);
+                    let toks = nc.tokenizer.encode(&txt, None);
+                    print!("\nAI> ");
+                    let _ = io::stdout().flush();
+                    let mut printer = StreamPrinter::new();
+                    let (gen_toks, stats) = nc.generate(&toks, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
+                        printer.push_token(t, tkr);
+                    })?;
+                    printer.finish();
+                    if stats.spec_steps > 0 {
+                        let acc_pct = 100.0 * stats.spec_accepted as f64 / stats.spec_drafted.max(1) as f64;
+                        let tps_step = (stats.spec_steps + stats.spec_accepted) as f64 / stats.spec_steps as f64;
+                        eprintln!(
+                            "[{:.2} T/s | {} tok | TTFT {:.0} ms | Spec {:.0}% ({:.2} tok/step) | VRAM {:.1}% / RAM {:.1}% / NVMe {:.1}%]\n",
+                            stats.decode_tps(), gen_toks.len(), stats.ttft_ms, acc_pct, tps_step,
+                            stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                        );
+                    } else {
+                        eprintln!(
+                            "[{:.2} T/s | {} tok | TTFT {:.0} ms | VRAM {:.1}% / RAM {:.1}% / NVMe {:.1}%]\n",
+                            stats.decode_tps(), gen_toks.len(), stats.ttft_ms,
+                            stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                        );
+                    }
+                    last_stats = Some(stats);
+                }
+                return Ok(());
+            }
+            other => return Err(format!("Unknown subcommand: {other}")),
+        }
+    }
+
     // Load draft model FIRST if requested so target's VRAM expert cache cleanly budgets remaining VRAM!
     let mut draft_model = if let Some(ref dp) = cli.draft_model {
         let d_opts = LoadOptions {
@@ -479,6 +688,17 @@ fn run_main() -> Result<(), String> {
     };
 
     match cli.cmd.as_str() {
+        "serve" => {
+            let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+            server::run_server(
+                server::ServeEngine::Generic {
+                    model: Box::new(model),
+                    draft: draft_model.map(Box::new),
+                    committed_tokens: Vec::new(),
+                },
+                scfg,
+            )
+        }
         "chat" => {
             let mut sampler = Sampler::new(sampler_cfg);
             let mut history: Vec<u32> = Vec::new();
