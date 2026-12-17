@@ -2085,6 +2085,43 @@ unsafe fn vec_dot_mxfp4_multi_vnni(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vec_dot_mxfp4_multi_avx2(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let b_cnt = xs_q8.len();
+    let nb = xs_q8[0].len();
+    let lut = _mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0,
+    );
+    let mask = _mm_set1_epi8(0x0F);
+    let ones = _mm256_set1_epi16(1);
+    for v in &mut outs[..b_cnt] {
+        *v = 0.0;
+    }
+    let mut ptr = w_row.as_ptr();
+    for b in 0..nb {
+        let d = e8m0_to_f32_half(*ptr);
+        let qbytes = _mm_loadu_si128(ptr.add(1) as *const __m128i);
+        let lo = _mm_shuffle_epi8(lut, _mm_and_si128(qbytes, mask));
+        let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(qbytes), mask));
+        let u32_vec = _mm256_set_m128i(hi, lo);
+        for bi in 0..b_cnt {
+            let xq = &xs_q8[bi][b];
+            let xv = _mm256_load_si256(xq.qs.as_ptr() as *const __m256i);
+            let p16 = _mm256_maddubs_epi16(u32_vec, xv);
+            let p32 = _mm256_madd_epi16(p16, ones);
+            let s128 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256::<1>(p32));
+            let s1 = _mm_add_epi32(s128, _mm_srli_si128::<8>(s128));
+            let s2 = _mm_add_epi32(s1, _mm_srli_si128::<4>(s1));
+            let sumi = _mm_cvtsi128_si32(s2);
+            outs[bi] += d * (xq.d * sumi as f32 - 12.0 * xq.s);
+        }
+        ptr = ptr.add(17);
+    }
+}
+
 #[inline]
 pub fn detect_avx512_vnni() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -2124,6 +2161,11 @@ pub fn vec_dot_quant_multi_dispatched(
                 GgmlType::MXFP4 => { vec_dot_mxfp4_multi_vnni(w_row, xs_q8, outs); return; }
                 _ => {}
             }
+        }
+    } else if ty == GgmlType::MXFP4 && is_x86_feature_detected!("avx2") {
+        unsafe {
+            vec_dot_mxfp4_multi_avx2(w_row, xs_q8, outs);
+            return;
         }
     }
     for b in 0..xs_f32.len() {

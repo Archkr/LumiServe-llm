@@ -501,7 +501,7 @@ fn run_main() -> Result<(), String> {
             vram_budget_mb: cli.vram_mb,
             ram_cache_mb: cli.ram_mb,
             cpu_threads: cli.threads,
-            max_batch: (cli.spec_k + 2).max(if cli.cmd == "serve" { 16 } else { 8 }),
+            max_batch: (cli.spec_k + 2).max(if cli.cmd == "serve" { 512 } else { 256 }),
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
