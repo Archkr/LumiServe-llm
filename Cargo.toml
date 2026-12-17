@@ -8,8 +8,9 @@ description = "From-scratch pure Rust (0 crates) + custom CUDA PTX + AVX-512/AVX
 
 [dependencies]
 # Zero ML framework dependencies, zero external crates!
-# Pure Rust std + direct Win32 FFI (kernel32.dll) + direct CUDA Driver API FFI (nvcuda.dll)
-# + custom CUDA PTX (sm_75+ forward-compatible to RTX 20xx/30xx/40xx/50xx) compiled at build time via nvcc.
+# Pure Rust std + direct OS FFI (Win32 kernel32.dll on Windows; libc/mmap/io_uring + /proc on Linux)
+# + direct CUDA Driver API FFI (nvcuda.dll / libcuda.so.1)
+# + custom CUDA PTX (sm_75+ forward-compatible to RTX 20xx/30xx/40xx/50xx) compiled at build time via nvcc/NVRTC.
 
 [profile.release]
 opt-level = 3

@@ -1,16 +1,23 @@
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::cuda::{CuDevicePtr, CudaContext, PinnedBuf};
 
 // ============================================================================
-// Tier 2: Async Overlapped Unbuffered Direct I/O NVMe Reader (Win32)
-// Bypasses Windows OS page cache completely (zero RAM bloat on 16 GB laptop!)
-// Supports concurrent QD=1..8 overlapped reads (~1.98-2.08 GB/s measured!)
+// Cross-platform 4K+ page-aligned anonymous memory helpers (VirtualAlloc / mmap)
 // ============================================================================
+#[cfg(windows)]
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -20,6 +27,7 @@ struct Overlapped {
     h_event: *mut core::ffi::c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateFileW(
@@ -68,18 +76,133 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+#[cfg(windows)]
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[cfg(windows)]
 const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+#[cfg(windows)]
 const ERROR_IO_PENDING: u32 = 997;
+#[cfg(windows)]
 const ERROR_HANDLE_EOF: u32 = 38;
+#[cfg(windows)]
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
+#[cfg(windows)]
 const PAGE_READWRITE: u32 = 0x04;
+#[cfg(windows)]
 const MEM_RELEASE: u32 = 0x8000;
+#[cfg(windows)]
 const INFINITE: u32 = 0xFFFF_FFFF;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn open(path: *const core::ffi::c_char, oflag: core::ffi::c_int, ...) -> core::ffi::c_int;
+    fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+    fn pread(
+        fd: core::ffi::c_int,
+        buf: *mut core::ffi::c_void,
+        count: usize,
+        offset: i64,
+    ) -> isize;
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        prot: core::ffi::c_int,
+        flags: core::ffi::c_int,
+        fd: core::ffi::c_int,
+        offset: i64,
+    ) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, length: usize) -> core::ffi::c_int;
+    #[cfg(target_os = "linux")]
+    fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+}
+
+#[cfg(unix)]
+const PROT_READ: core::ffi::c_int = 1;
+#[cfg(unix)]
+const PROT_WRITE: core::ffi::c_int = 2;
+#[cfg(unix)]
+const MAP_SHARED: core::ffi::c_int = 1;
+#[cfg(unix)]
+const MAP_PRIVATE: core::ffi::c_int = 2;
+#[cfg(target_os = "linux")]
+const MAP_ANONYMOUS: core::ffi::c_int = 0x20;
+#[cfg(all(unix, not(target_os = "linux")))]
+const MAP_ANONYMOUS: core::ffi::c_int = 0x1000;
+#[cfg(target_os = "linux")]
+const MAP_POPULATE: core::ffi::c_int = 0x8000;
+#[cfg(unix)]
+const MAP_FAILED: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+#[cfg(unix)]
+const O_RDONLY: core::ffi::c_int = 0;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: core::ffi::c_int = 0x80000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_CLOEXEC: core::ffi::c_int = 0;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const O_DIRECT: core::ffi::c_int = 0x4000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECT: core::ffi::c_int = 0x10000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+const O_DIRECT: core::ffi::c_int = 0x4000;
+#[cfg(unix)]
+const EINTR: i32 = 4;
+#[cfg(unix)]
+const EAGAIN: i32 = 11;
+#[cfg(unix)]
+const EINVAL: i32 = 22;
+#[cfg(target_os = "linux")]
+const EOPNOTSUPP: i32 = 95;
+
+#[cfg(windows)]
+#[inline]
+unsafe fn alloc_aligned_pages(bytes: usize) -> *mut u8 {
+    unsafe { VirtualAlloc(ptr::null_mut(), bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE) }
+}
+
+#[cfg(windows)]
+#[inline]
+unsafe fn free_aligned_pages(p: *mut u8, _bytes: usize) {
+    unsafe {
+        VirtualFree(p as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn alloc_aligned_pages(bytes: usize) -> *mut u8 {
+    let p = unsafe {
+        mmap(
+            ptr::null_mut(),
+            bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == MAP_FAILED {
+        ptr::null_mut()
+    } else {
+        p as *mut u8
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn free_aligned_pages(p: *mut u8, bytes: usize) {
+    unsafe {
+        munmap(p as *mut core::ffi::c_void, bytes);
+    }
+}
+
 const SECTOR_ALIGN: usize = 4096;
 pub const MAX_QD: usize = 32;
 
@@ -98,6 +221,13 @@ pub struct DirectReadRaw {
     pub exact_len: usize,
 }
 
+// ============================================================================
+// Tier 2: Async Overlapped Unbuffered Direct I/O NVMe Reader
+// - Windows: CreateFileW(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)
+// - Linux:   O_DIRECT + zero-dependency raw io_uring (with pread fallback)
+// Bypasses OS page cache completely (zero RAM bloat on low-RAM laptops!)
+// ============================================================================
+#[cfg(windows)]
 pub struct DirectNvmeReader {
     handle: *mut core::ffi::c_void,
     bounce_bufs: [*mut u8; MAX_QD],
@@ -111,8 +241,10 @@ pub struct DirectNvmeReader {
     pub total_bytes_read: u64,
 }
 
+#[cfg(windows)]
 unsafe impl Send for DirectNvmeReader {}
 
+#[cfg(windows)]
 impl DirectNvmeReader {
     pub fn open(path: &Path, max_read_bytes: usize) -> Result<Self, String> {
         let wide: Vec<u16> = OsStr::new(path)
@@ -147,7 +279,7 @@ impl DirectNvmeReader {
             let mut events = [ptr::null_mut(); MAX_QD];
             for i in 0..MAX_QD {
                 if bounce_cap > 0 {
-                    bounce_bufs[i] = VirtualAlloc(ptr::null_mut(), bounce_cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+                    bounce_bufs[i] = alloc_aligned_pages(bounce_cap);
                     if bounce_bufs[i].is_null() {
                         return Err(format!("VirtualAlloc failed for NVMe bounce buffer ({bounce_cap} bytes)"));
                     }
@@ -177,9 +309,9 @@ impl DirectNvmeReader {
         unsafe {
             for i in 0..MAX_QD {
                 if !self.bounce_bufs[i].is_null() {
-                    VirtualFree(self.bounce_bufs[i] as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                    free_aligned_pages(self.bounce_bufs[i], self.bounce_cap);
                 }
-                self.bounce_bufs[i] = VirtualAlloc(ptr::null_mut(), new_cap, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+                self.bounce_bufs[i] = alloc_aligned_pages(new_cap);
                 if self.bounce_bufs[i].is_null() {
                     return Err(format!("VirtualAlloc resize failed ({new_cap} bytes)"));
                 }
@@ -189,7 +321,7 @@ impl DirectNvmeReader {
         Ok(())
     }
 
-    /// Non-blocking submit of up to MAX_QD=16 overlapped NVMe Direct I/O reads!
+    /// Non-blocking submit of up to MAX_QD=32 overlapped NVMe Direct I/O reads!
     /// Returns immediately (~20 us) so CPU AVX-512 VNNI & GPU CUDA can run in parallel!
     pub fn submit_wave(&mut self, reqs: &[DirectReadReq<'_>]) -> Result<usize, String> {
         debug_assert_eq!(self.pending_n, 0, "Previous NVMe wave was not completed");
@@ -278,7 +410,7 @@ impl DirectNvmeReader {
         Ok(total_io_bytes)
     }
 
-    /// ZERO-COPY non-blocking submit of up to MAX_QD=16 overlapped NVMe Direct I/O reads
+    /// ZERO-COPY non-blocking submit of up to MAX_QD=32 overlapped NVMe Direct I/O reads
     /// directly into 4096-byte aligned RamExpertCache slots (ZERO bounce buffers, ZERO memcpy!!).
     /// Returns `(submitted_count, head_skips_array)`.
     pub fn submit_direct_wave(&mut self, reqs: &[DirectReadRaw]) -> Result<(usize, [u16; MAX_QD]), String> {
@@ -356,10 +488,712 @@ impl DirectNvmeReader {
         self.total_bytes_read += total_io_bytes;
         Ok(total_io_bytes)
     }
+}
 
-    /// Stream `nbytes` starting at `file_offset` directly from NVMe (FILE_FLAG_NO_BUFFERING)
+#[cfg(windows)]
+impl Drop for DirectNvmeReader {
+    fn drop(&mut self) {
+        unsafe {
+            for i in 0..MAX_QD {
+                if !self.bounce_bufs[i].is_null() {
+                    free_aligned_pages(self.bounce_bufs[i], self.bounce_cap);
+                }
+                if !self.events[i].is_null() {
+                    CloseHandle(self.events[i]);
+                }
+            }
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Linux zero-dependency raw io_uring ring (direct syscalls, no liburing.so needed!)
+// ============================================================================
+#[cfg(target_os = "linux")]
+const SYS_IO_URING_SETUP: core::ffi::c_long = 425;
+#[cfg(target_os = "linux")]
+const SYS_IO_URING_ENTER: core::ffi::c_long = 426;
+#[cfg(target_os = "linux")]
+const IORING_OFF_SQ_RING: i64 = 0;
+#[cfg(target_os = "linux")]
+const IORING_OFF_CQ_RING: i64 = 0x8000_0000;
+#[cfg(target_os = "linux")]
+const IORING_OFF_SQES: i64 = 0x1000_0000;
+#[cfg(target_os = "linux")]
+const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+#[cfg(target_os = "linux")]
+const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+#[cfg(target_os = "linux")]
+const IORING_OP_READ: u8 = 22;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoSqringOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    flags: u32,
+    dropped: u32,
+    array: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoCqringOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    overflow: u32,
+    cqes: u32,
+    flags: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoUringParams {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    sq_thread_cpu: u32,
+    sq_thread_idle: u32,
+    features: u32,
+    wq_fd: u32,
+    resv: [u32; 3],
+    sq_off: IoSqringOffsets,
+    cq_off: IoCqringOffsets,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoUringSqe {
+    opcode: u8,
+    flags: u8,
+    ioprio: u16,
+    fd: i32,
+    off: u64,
+    addr: u64,
+    len: u32,
+    rw_flags: u32,
+    user_data: u64,
+    buf_index: u16,
+    personality: u16,
+    splice_fd_in: i32,
+    addr3: u64,
+    _pad2: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoUringCqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+}
+
+#[cfg(target_os = "linux")]
+struct IoUring {
+    ring_fd: core::ffi::c_int,
+    sq_ring_ptr: *mut u8,
+    sq_ring_sz: usize,
+    cq_ring_ptr: *mut u8,
+    cq_ring_sz: usize,
+    single_mmap: bool,
+    sqes: *mut IoUringSqe,
+    sqes_sz: usize,
+    sq_tail: *mut u32,
+    sq_array: *mut u32,
+    sq_mask: u32,
+    cq_head: *mut u32,
+    cq_tail: *mut u32,
+    cqes: *mut IoUringCqe,
+    cq_mask: u32,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for IoUring {}
+
+#[cfg(target_os = "linux")]
+impl IoUring {
+    fn new(entries: u32) -> Option<Self> {
+        unsafe {
+            let mut params: IoUringParams = std::mem::zeroed();
+            let fd = syscall(
+                SYS_IO_URING_SETUP,
+                entries as core::ffi::c_long,
+                &mut params as *mut IoUringParams,
+            );
+            if fd < 0 {
+                return None;
+            }
+            let ring_fd = fd as core::ffi::c_int;
+            let mut sq_ring_sz = params.sq_off.array as usize
+                + params.sq_entries as usize * std::mem::size_of::<u32>();
+            let mut cq_ring_sz = params.cq_off.cqes as usize
+                + params.cq_entries as usize * std::mem::size_of::<IoUringCqe>();
+            let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+            if single_mmap {
+                let max_sz = sq_ring_sz.max(cq_ring_sz);
+                sq_ring_sz = max_sz;
+                cq_ring_sz = max_sz;
+            }
+            let sq_ring = mmap(
+                ptr::null_mut(),
+                sq_ring_sz,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_POPULATE,
+                ring_fd,
+                IORING_OFF_SQ_RING,
+            );
+            if sq_ring == MAP_FAILED {
+                close(ring_fd);
+                return None;
+            }
+            let cq_ring = if single_mmap {
+                sq_ring
+            } else {
+                let p = mmap(
+                    ptr::null_mut(),
+                    cq_ring_sz,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE,
+                    ring_fd,
+                    IORING_OFF_CQ_RING,
+                );
+                if p == MAP_FAILED {
+                    munmap(sq_ring, sq_ring_sz);
+                    close(ring_fd);
+                    return None;
+                }
+                p
+            };
+            let sqes_sz = params.sq_entries as usize * std::mem::size_of::<IoUringSqe>();
+            let sqes = mmap(
+                ptr::null_mut(),
+                sqes_sz,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_POPULATE,
+                ring_fd,
+                IORING_OFF_SQES,
+            );
+            if sqes == MAP_FAILED {
+                if !single_mmap {
+                    munmap(cq_ring, cq_ring_sz);
+                }
+                munmap(sq_ring, sq_ring_sz);
+                close(ring_fd);
+                return None;
+            }
+            let sq_ring_ptr = sq_ring as *mut u8;
+            let cq_ring_ptr = cq_ring as *mut u8;
+            let sq_tail = sq_ring_ptr.add(params.sq_off.tail as usize) as *mut u32;
+            let sq_array = sq_ring_ptr.add(params.sq_off.array as usize) as *mut u32;
+            let sq_mask = *(sq_ring_ptr.add(params.sq_off.ring_mask as usize) as *const u32);
+            let cq_head = cq_ring_ptr.add(params.cq_off.head as usize) as *mut u32;
+            let cq_tail = cq_ring_ptr.add(params.cq_off.tail as usize) as *mut u32;
+            let cqes = cq_ring_ptr.add(params.cq_off.cqes as usize) as *mut IoUringCqe;
+            let cq_mask = *(cq_ring_ptr.add(params.cq_off.ring_mask as usize) as *const u32);
+
+            Some(Self {
+                ring_fd,
+                sq_ring_ptr,
+                sq_ring_sz,
+                cq_ring_ptr,
+                cq_ring_sz,
+                single_mmap,
+                sqes: sqes as *mut IoUringSqe,
+                sqes_sz,
+                sq_tail,
+                sq_array,
+                sq_mask,
+                cq_head,
+                cq_tail,
+                cqes,
+                cq_mask,
+            })
+        }
+    }
+
+    unsafe fn submit_reads(
+        &mut self,
+        fd: core::ffi::c_int,
+        count: usize,
+        meta: &[(u64, usize, usize, usize); MAX_QD],
+        dsts: &[*mut u8; MAX_QD],
+    ) -> Result<(), String> {
+        unsafe {
+            let tail = AtomicU32::from_ptr(self.sq_tail).load(Ordering::Relaxed);
+            for b in 0..count {
+                let (aligned_off, _, aligned_len, _) = meta[b];
+                let slot = tail.wrapping_add(b as u32) & self.sq_mask;
+                let sqe = self.sqes.add(slot as usize);
+                ptr::write_bytes(sqe, 0, 1);
+                (*sqe).opcode = IORING_OP_READ;
+                (*sqe).fd = fd;
+                (*sqe).off = aligned_off;
+                (*sqe).addr = dsts[b] as u64;
+                (*sqe).len = aligned_len as u32;
+                (*sqe).user_data = b as u64;
+                *self.sq_array.add(slot as usize) = slot;
+            }
+            AtomicU32::from_ptr(self.sq_tail)
+                .store(tail.wrapping_add(count as u32), Ordering::Release);
+
+            let mut remaining = count as u32;
+            while remaining > 0 {
+                let ret = syscall(
+                    SYS_IO_URING_ENTER,
+                    self.ring_fd as core::ffi::c_long,
+                    remaining as core::ffi::c_long,
+                    0 as core::ffi::c_long,
+                    0 as core::ffi::c_long,
+                    ptr::null::<core::ffi::c_void>(),
+                    0usize,
+                );
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINTR) {
+                        continue;
+                    }
+                    return Err(format!("io_uring_enter(submit) failed: {err}"));
+                }
+                let submitted = ret as u32;
+                if submitted == 0 {
+                    return Err("io_uring_enter(submit) returned 0".into());
+                }
+                remaining = remaining.saturating_sub(submitted);
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn wait_reads(
+        &mut self,
+        expected: usize,
+        results: &mut [i32; MAX_QD],
+    ) -> Result<(), String> {
+        unsafe {
+            let mut completed = 0usize;
+            while completed < expected {
+                let mut head = AtomicU32::from_ptr(self.cq_head).load(Ordering::Relaxed);
+                let tail = AtomicU32::from_ptr(self.cq_tail).load(Ordering::Acquire);
+                if head == tail {
+                    let ret = syscall(
+                        SYS_IO_URING_ENTER,
+                        self.ring_fd as core::ffi::c_long,
+                        0 as core::ffi::c_long,
+                        (expected - completed) as core::ffi::c_long,
+                        IORING_ENTER_GETEVENTS as core::ffi::c_long,
+                        ptr::null::<core::ffi::c_void>(),
+                        0usize,
+                    );
+                    if ret < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(EINTR) {
+                            continue;
+                        }
+                        return Err(format!("io_uring_enter(wait) failed: {err}"));
+                    }
+                    continue;
+                }
+                while head != tail {
+                    let cqe = *self.cqes.add((head & self.cq_mask) as usize);
+                    let idx = cqe.user_data as usize;
+                    if idx < MAX_QD {
+                        results[idx] = cqe.res;
+                    }
+                    head = head.wrapping_add(1);
+                    completed += 1;
+                }
+                AtomicU32::from_ptr(self.cq_head).store(head, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IoUring {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sqes.is_null() {
+                munmap(self.sqes as *mut core::ffi::c_void, self.sqes_sz);
+            }
+            if !self.single_mmap && !self.cq_ring_ptr.is_null() {
+                munmap(self.cq_ring_ptr as *mut core::ffi::c_void, self.cq_ring_sz);
+            }
+            if !self.sq_ring_ptr.is_null() {
+                munmap(self.sq_ring_ptr as *mut core::ffi::c_void, self.sq_ring_sz);
+            }
+            if self.ring_fd >= 0 {
+                close(self.ring_fd);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn pread_aligned(
+    fd: core::ffi::c_int,
+    is_direct: bool,
+    dst: *mut u8,
+    aligned_off: u64,
+    aligned_len: usize,
+    min_needed: usize,
+) -> Result<usize, String> {
+    let mut done = 0usize;
+    while done < min_needed && done < aligned_len {
+        let n = unsafe {
+            pread(
+                fd,
+                dst.add(done) as *mut core::ffi::c_void,
+                aligned_len - done,
+                (aligned_off + done as u64) as i64,
+            )
+        };
+        if n > 0 {
+            done += n as usize;
+            // On O_DIRECT, a short read that isn't 4K-aligned already reached EOF;
+            // continuing at an unaligned offset would fail with EINVAL.
+            if is_direct && (done % SECTOR_ALIGN != 0) {
+                break;
+            }
+        } else if n == 0 {
+            break; // EOF
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(EINTR) || err.raw_os_error() == Some(EAGAIN) {
+                continue;
+            }
+            return Err(format!("DirectNvmeReader pread failed: {err}"));
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(unix)]
+pub struct DirectNvmeReader {
+    fd: core::ffi::c_int,
+    is_direct: bool,
+    #[cfg(target_os = "linux")]
+    ring: Option<IoUring>,
+    bounce_bufs: [*mut u8; MAX_QD],
+    bounce_cap: usize,
+    pending_n: usize,
+    pending_submitted: bool,
+    pending_meta: [(u64, usize, usize, usize); MAX_QD], // (aligned_off, head_skip, aligned_len, exact_len)
+    pending_dsts: [*mut u8; MAX_QD],
+    pub total_bytes_read: u64,
+}
+
+#[cfg(unix)]
+unsafe impl Send for DirectNvmeReader {}
+
+#[cfg(unix)]
+impl DirectNvmeReader {
+    pub fn open(path: &Path, max_read_bytes: usize) -> Result<Self, String> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("Invalid path with interior NUL: {:?}", path))?;
+        let (fd, is_direct) = unsafe {
+            #[cfg(target_os = "linux")]
+            let mut is_direct = true;
+            #[cfg(not(target_os = "linux"))]
+            let is_direct = false;
+
+            #[cfg(target_os = "linux")]
+            let mut fd = open(c_path.as_ptr(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+            #[cfg(not(target_os = "linux"))]
+            let fd = open(c_path.as_ptr(), O_RDONLY | O_CLOEXEC);
+
+            #[cfg(target_os = "linux")]
+            if fd < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // Gracefully fall back to buffered O_RDONLY on filesystems without O_DIRECT (e.g. tmpfs /tmp)
+                if errno == EINVAL || errno == EOPNOTSUPP {
+                    is_direct = false;
+                    fd = open(c_path.as_ptr(), O_RDONLY | O_CLOEXEC);
+                }
+            }
+            (fd, is_direct)
+        };
+        if fd < 0 {
+            return Err(format!(
+                "DirectNvmeReader open failed ({}) for {:?}",
+                std::io::Error::last_os_error(),
+                path
+            ));
+        }
+
+        let bounce_cap = if max_read_bytes == 0 {
+            0
+        } else {
+            ((max_read_bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN
+        };
+        let mut bounce_bufs = [ptr::null_mut(); MAX_QD];
+        if bounce_cap > 0 {
+            for i in 0..MAX_QD {
+                bounce_bufs[i] = unsafe { alloc_aligned_pages(bounce_cap) };
+                if bounce_bufs[i].is_null() {
+                    for j in 0..i {
+                        unsafe { free_aligned_pages(bounce_bufs[j], bounce_cap) };
+                    }
+                    unsafe { close(fd) };
+                    return Err(format!("mmap failed for NVMe bounce buffer ({bounce_cap} bytes)"));
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let ring = IoUring::new((MAX_QD * 2) as u32);
+
+        Ok(Self {
+            fd,
+            is_direct,
+            #[cfg(target_os = "linux")]
+            ring,
+            bounce_bufs,
+            bounce_cap,
+            pending_n: 0,
+            pending_submitted: false,
+            pending_meta: [(0, 0, 0, 0); MAX_QD],
+            pending_dsts: [ptr::null_mut(); MAX_QD],
+            total_bytes_read: 0,
+        })
+    }
+
+    fn ensure_cap(&mut self, needed: usize) -> Result<(), String> {
+        if needed <= self.bounce_cap {
+            return Ok(());
+        }
+        let new_cap = ((needed + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
+        unsafe {
+            for i in 0..MAX_QD {
+                if !self.bounce_bufs[i].is_null() {
+                    free_aligned_pages(self.bounce_bufs[i], self.bounce_cap);
+                    self.bounce_bufs[i] = ptr::null_mut();
+                }
+            }
+            for i in 0..MAX_QD {
+                self.bounce_bufs[i] = alloc_aligned_pages(new_cap);
+                if self.bounce_bufs[i].is_null() {
+                    for j in 0..i {
+                        free_aligned_pages(self.bounce_bufs[j], new_cap);
+                        self.bounce_bufs[j] = ptr::null_mut();
+                    }
+                    self.bounce_cap = 0;
+                    return Err(format!("mmap resize failed ({new_cap} bytes)"));
+                }
+            }
+        }
+        self.bounce_cap = new_cap;
+        Ok(())
+    }
+
+    fn submit_pending(&mut self, batch_n: usize) -> Result<(), String> {
+        self.pending_n = batch_n;
+        self.pending_submitted = false;
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut ring) = self.ring {
+            unsafe {
+                ring.submit_reads(self.fd, batch_n, &self.pending_meta, &self.pending_dsts)?;
+            }
+            self.pending_submitted = true;
+        }
+        Ok(())
+    }
+
+    fn complete_pending(&mut self) -> Result<u64, String> {
+        let batch_n = self.pending_n;
+        if batch_n == 0 {
+            return Ok(0);
+        }
+        let mut total_io_bytes = 0u64;
+
+        #[cfg(target_os = "linux")]
+        if self.pending_submitted {
+            let mut results = [0i32; MAX_QD];
+            if let Some(ref mut ring) = self.ring {
+                unsafe { ring.wait_reads(batch_n, &mut results)? };
+            }
+            let mut disable_ring = false;
+            for b in 0..batch_n {
+                let (aligned_off, head_skip, aligned_len, exact_len) = self.pending_meta[b];
+                let min_needed = head_skip + exact_len;
+                let res = results[b];
+                if res < 0 {
+                    let errno = -res;
+                    if errno == EINTR || errno == EAGAIN || errno == EINVAL {
+                        if errno == EINVAL {
+                            disable_ring = true;
+                        }
+                        let got = unsafe {
+                            pread_aligned(self.fd, self.is_direct, self.pending_dsts[b], aligned_off, aligned_len, min_needed)?
+                        };
+                        total_io_bytes += (got as u64).max(aligned_len as u64);
+                    } else {
+                        self.pending_n = 0;
+                        self.pending_submitted = false;
+                        return Err(format!("DirectNvmeReader io_uring read failed: errno={errno}"));
+                    }
+                } else {
+                    let mut got = res as usize;
+                    if got < min_needed && got < aligned_len && (!self.is_direct || (got % SECTOR_ALIGN == 0)) {
+                        let rem = unsafe {
+                            pread_aligned(
+                                self.fd,
+                                self.is_direct,
+                                self.pending_dsts[b].add(got),
+                                aligned_off + got as u64,
+                                aligned_len - got,
+                                min_needed - got,
+                            )?
+                        };
+                        got += rem;
+                    }
+                    total_io_bytes += (got as u64).max(aligned_len as u64);
+                }
+            }
+            if disable_ring {
+                self.ring = None;
+            }
+            self.pending_n = 0;
+            self.pending_submitted = false;
+            self.total_bytes_read += total_io_bytes;
+            return Ok(total_io_bytes);
+        }
+
+        // Synchronous pread fallback (used when io_uring is disabled by seccomp/kernel)
+        for b in 0..batch_n {
+            let (aligned_off, head_skip, aligned_len, exact_len) = self.pending_meta[b];
+            let got = unsafe {
+                pread_aligned(
+                    self.fd,
+                    self.is_direct,
+                    self.pending_dsts[b],
+                    aligned_off,
+                    aligned_len,
+                    head_skip + exact_len,
+                )?
+            };
+            total_io_bytes += (got as u64).max(aligned_len as u64);
+        }
+        self.pending_n = 0;
+        self.pending_submitted = false;
+        self.total_bytes_read += total_io_bytes;
+        Ok(total_io_bytes)
+    }
+
+    /// Non-blocking submit of up to MAX_QD=32 async NVMe Direct I/O reads via io_uring!
+    pub fn submit_wave(&mut self, reqs: &[DirectReadReq<'_>]) -> Result<usize, String> {
+        debug_assert_eq!(self.pending_n, 0, "Previous NVMe wave was not completed");
+        let batch_n = reqs.len().min(MAX_QD);
+        if batch_n == 0 {
+            return Ok(0);
+        }
+        let mut max_aligned = 0usize;
+        for b in 0..batch_n {
+            let off = reqs[b].file_offset;
+            let len = reqs[b].dst.len();
+            let aligned_off = off & !((SECTOR_ALIGN as u64) - 1);
+            let head_skip = (off - aligned_off) as usize;
+            let aligned_len = ((head_skip + len + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
+            if aligned_len > max_aligned {
+                max_aligned = aligned_len;
+            }
+            self.pending_meta[b] = (aligned_off, head_skip, aligned_len, len);
+        }
+        self.ensure_cap(max_aligned)?;
+        for b in 0..batch_n {
+            self.pending_dsts[b] = self.bounce_bufs[b];
+        }
+        self.submit_pending(batch_n)?;
+        Ok(batch_n)
+    }
+
+    /// Complete the in-flight wave submitted by `submit_wave` and copy into `reqs[..pending_n]`.
+    pub fn finish_wave(&mut self, reqs: &mut [DirectReadReq<'_>]) -> Result<u64, String> {
+        let batch_n = self.pending_n;
+        if batch_n == 0 {
+            return Ok(0);
+        }
+        let total_io_bytes = self.complete_pending()?;
+        unsafe {
+            for b in 0..batch_n {
+                let (_, head_skip, _, _) = self.pending_meta[b];
+                let dst = &mut reqs[b].dst;
+                let src_slice = std::slice::from_raw_parts(
+                    self.bounce_bufs[b].add(head_skip),
+                    dst.len(),
+                );
+                dst.copy_from_slice(src_slice);
+            }
+        }
+        Ok(total_io_bytes)
+    }
+
+    /// ZERO-COPY non-blocking submit of up to MAX_QD=32 async NVMe Direct I/O reads
+    /// directly into 4096-byte aligned RamExpertCache slots (ZERO bounce buffers, ZERO memcpy!!).
+    pub fn submit_direct_wave(&mut self, reqs: &[DirectReadRaw]) -> Result<(usize, [u16; MAX_QD]), String> {
+        debug_assert_eq!(self.pending_n, 0, "Previous NVMe wave was not completed");
+        let batch_n = reqs.len().min(MAX_QD);
+        let mut skips = [0u16; MAX_QD];
+        if batch_n == 0 {
+            return Ok((0, skips));
+        }
+        for b in 0..batch_n {
+            let r = reqs[b];
+            let aligned_off = r.file_offset & !((SECTOR_ALIGN as u64) - 1);
+            let head_skip = (r.file_offset - aligned_off) as usize;
+            let aligned_len = ((head_skip + r.exact_len + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
+            debug_assert!((r.raw_dst as usize) % SECTOR_ALIGN == 0, "raw_dst not 4K aligned");
+            debug_assert!(aligned_len <= r.raw_cap, "aligned_len {} > raw_cap {}", aligned_len, r.raw_cap);
+            skips[b] = head_skip as u16;
+            self.pending_meta[b] = (aligned_off, head_skip, aligned_len, r.exact_len);
+            self.pending_dsts[b] = r.raw_dst;
+        }
+        self.submit_pending(batch_n)?;
+        Ok((batch_n, skips))
+    }
+
+    /// Complete the zero-copy direct wave submitted by `submit_direct_wave` (ZERO memcpy!!).
+    pub fn finish_direct_wave(&mut self) -> Result<u64, String> {
+        self.complete_pending()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirectNvmeReader {
+    fn drop(&mut self) {
+        unsafe {
+            for i in 0..MAX_QD {
+                if !self.bounce_bufs[i].is_null() {
+                    free_aligned_pages(self.bounce_bufs[i], self.bounce_cap);
+                }
+            }
+            if self.fd >= 0 {
+                close(self.fd);
+            }
+        }
+    }
+}
+
+impl DirectNvmeReader {
+    /// Stream `nbytes` starting at `file_offset` directly from NVMe (unbuffered Direct I/O)
     /// into a newly allocated `GpuBuf` in 16 MiB chunks via a single reusable 4K-aligned staging buffer.
-    /// Guarantees ZERO Windows OS page-cache / mmap RAM bloat when loading multi-GB models!
+    /// Guarantees ZERO OS page-cache / mmap RAM bloat when loading multi-GB models!
     pub fn stream_file_to_gpu(
         &mut self,
         ctx: &CudaContext,
@@ -387,7 +1221,7 @@ impl DirectNvmeReader {
         Ok(gpu_buf)
     }
 
-    /// Issue up to MAX_QD=16 sector-aligned overlapped NVMe Direct I/O reads concurrently!
+    /// Issue up to MAX_QD=32 sector-aligned async NVMe Direct I/O reads concurrently!
     pub fn read_batch(&mut self, reqs: &mut [DirectReadReq<'_>]) -> Result<u64, String> {
         let mut total_io_bytes = 0u64;
         let mut idx = 0;
@@ -397,24 +1231,6 @@ impl DirectNvmeReader {
             idx += n;
         }
         Ok(total_io_bytes)
-    }
-}
-
-impl Drop for DirectNvmeReader {
-    fn drop(&mut self) {
-        unsafe {
-            for i in 0..MAX_QD {
-                if !self.bounce_bufs[i].is_null() {
-                    VirtualFree(self.bounce_bufs[i] as *mut core::ffi::c_void, 0, MEM_RELEASE);
-                }
-                if !self.events[i].is_null() {
-                    CloseHandle(self.events[i]);
-                }
-            }
-            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.handle);
-            }
-        }
     }
 }
 
@@ -601,9 +1417,7 @@ impl RamExpertCache {
         let mut num_slots = max_by_budget.min(total_experts_in_model.max(16));
         let mut total_bytes = num_slots * slab_bytes;
         let slab_mem = loop {
-            let mem = unsafe {
-                VirtualAlloc(ptr::null_mut(), total_bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-            };
+            let mem = unsafe { alloc_aligned_pages(total_bytes.max(SECTOR_ALIGN)) };
             if !mem.is_null() || num_slots <= 16 {
                 break mem;
             }
@@ -613,7 +1427,7 @@ impl RamExpertCache {
         };
         if slab_mem.is_null() {
             return Err(format!(
-                "RamExpertCache VirtualAlloc failed for {:.1} MiB",
+                "RamExpertCache aligned allocation failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -965,7 +1779,7 @@ impl Drop for RamExpertCache {
     fn drop(&mut self) {
         if !self.slab_mem.is_null() {
             unsafe {
-                VirtualFree(self.slab_mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                free_aligned_pages(self.slab_mem, self.total_bytes.max(SECTOR_ALIGN));
             }
             self.slab_mem = ptr::null_mut();
         }
@@ -1316,12 +2130,10 @@ impl DenseNvmeArena {
             strides[i] = align_mat(max_mat_bytes[i]);
             total_bytes += strides[i];
         }
-        let mem = unsafe {
-            VirtualAlloc(ptr::null_mut(), total_bytes.max(4096), MEM_COMMIT_RESERVE, PAGE_READWRITE)
-        };
+        let mem = unsafe { alloc_aligned_pages(total_bytes.max(4096)) };
         if mem.is_null() {
             return Err(format!(
-                "DenseNvmeArena VirtualAlloc failed for {:.1} MiB",
+                "DenseNvmeArena aligned allocation failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -1387,7 +2199,7 @@ impl Drop for DenseNvmeArena {
     fn drop(&mut self) {
         if !self.mem.is_null() {
             unsafe {
-                VirtualFree(self.mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                free_aligned_pages(self.mem, self.total_bytes.max(4096));
             }
             self.mem = ptr::null_mut();
         }
@@ -1403,9 +2215,9 @@ pub struct AlignedLoadBuf {
 impl AlignedLoadBuf {
     pub fn new(bytes: usize) -> Result<Self, String> {
         let cap = ((bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
-        let ptr = unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+        let ptr = unsafe { alloc_aligned_pages(cap) };
         if ptr.is_null() {
-            return Err(format!("AlignedLoadBuf VirtualAlloc failed ({cap} bytes)"));
+            return Err(format!("AlignedLoadBuf aligned allocation failed ({cap} bytes)"));
         }
         Ok(Self { ptr, cap })
     }
@@ -1415,7 +2227,7 @@ impl Drop for AlignedLoadBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                VirtualFree(self.ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                free_aligned_pages(self.ptr, self.cap);
             }
             self.ptr = ptr::null_mut();
         }

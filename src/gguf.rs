@@ -1,12 +1,17 @@
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use crate::quant::GgmlType;
 
-// Raw Win32 FFI for zero-dependency memory mapping & file size
+// Raw OS FFI for zero-dependency memory mapping & file size
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateFileW(
@@ -38,16 +43,45 @@ unsafe extern "system" {
     fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
 }
 
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+#[cfg(windows)]
 const PAGE_READONLY: u32 = 0x02;
+#[cfg(windows)]
 const FILE_MAP_READ: u32 = 0x0004;
+#[cfg(windows)]
 const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        length: usize,
+        prot: core::ffi::c_int,
+        flags: core::ffi::c_int,
+        fd: core::ffi::c_int,
+        offset: i64,
+    ) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, length: usize) -> core::ffi::c_int;
+}
+
+#[cfg(unix)]
+const PROT_READ: core::ffi::c_int = 1;
+#[cfg(unix)]
+const MAP_PRIVATE: core::ffi::c_int = 2;
+#[cfg(unix)]
+const MAP_FAILED: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+
 pub struct MmapFile {
+    #[cfg(windows)]
     file_handle: *mut core::ffi::c_void,
+    #[cfg(windows)]
     map_handle: *mut core::ffi::c_void,
     ptr: *const u8,
     len: usize,
@@ -58,6 +92,7 @@ unsafe impl Send for MmapFile {}
 unsafe impl Sync for MmapFile {}
 
 impl MmapFile {
+    #[cfg(windows)]
     pub fn open(path: &Path) -> Result<Self, String> {
         let wide: Vec<u16> = OsStr::new(path)
             .encode_wide()
@@ -108,6 +143,43 @@ impl MmapFile {
         }
     }
 
+    #[cfg(unix)]
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open {:?}: {e}", path))?;
+        let fsize = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat {:?}: {e}", path))?
+            .len();
+        if fsize == 0 {
+            return Err(format!("Empty file: {:?}", path));
+        }
+        let len = usize::try_from(fsize)
+            .map_err(|_| format!("File too large to mmap ({fsize} bytes): {:?}", path))?;
+        unsafe {
+            let mapped = mmap(
+                ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            );
+            if mapped == MAP_FAILED || mapped.is_null() {
+                return Err(format!(
+                    "mmap failed for {:?}: {}",
+                    path,
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // Dropping `file` closes the fd; POSIX guarantees the mapping remains valid until `munmap`.
+            Ok(Self {
+                ptr: mapped as *const u8,
+                len,
+            })
+        }
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
@@ -121,6 +193,7 @@ impl MmapFile {
 
 impl Drop for MmapFile {
     fn drop(&mut self) {
+        #[cfg(windows)]
         unsafe {
             if !self.ptr.is_null() {
                 UnmapViewOfFile(self.ptr);
@@ -130,6 +203,12 @@ impl Drop for MmapFile {
             }
             if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
                 CloseHandle(self.file_handle);
+            }
+        }
+        #[cfg(unix)]
+        unsafe {
+            if !self.ptr.is_null() && self.len > 0 {
+                munmap(self.ptr as *mut core::ffi::c_void, self.len);
             }
         }
     }

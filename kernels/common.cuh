@@ -8,7 +8,11 @@ typedef int                int32_t;
 typedef unsigned int       uint32_t;
 typedef long long          int64_t;
 typedef unsigned long long uint64_t;
+#if defined(__LP64__)
+typedef unsigned long      size_t;
+#else
 typedef unsigned long long size_t;
+#endif
 
 __device__ __forceinline__ int __dp4a(int srcA, int srcB, int c) {
     int ret;

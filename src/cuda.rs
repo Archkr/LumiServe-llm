@@ -13,16 +13,57 @@ pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
 pub type CuDevicePtr = u64;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
 }
 
+#[cfg(unix)]
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[cfg(windows)]
+unsafe fn open_cuda_driver() -> Result<*mut c_void, String> {
+    let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const c_char) };
+    if lib.is_null() {
+        return Err("Could not load nvcuda.dll — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with a Windows NVIDIA driver installed is required.".into());
+    }
+    Ok(lib)
+}
+
+#[cfg(unix)]
+unsafe fn open_cuda_driver() -> Result<*mut c_void, String> {
+    const RTLD_NOW: c_int = 2;
+    for name in [b"libcuda.so.1\0".as_slice(), b"libcuda.so\0".as_slice()] {
+        let lib = unsafe { dlopen(name.as_ptr() as *const c_char, RTLD_NOW) };
+        if !lib.is_null() {
+            return Ok(lib);
+        }
+    }
+    Err("Could not load libcuda.so.1 or libcuda.so — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with the NVIDIA Linux driver installed is required.".into())
+}
+
+#[cfg(windows)]
+#[inline]
+unsafe fn load_cuda_symbol(lib: *mut c_void, cname: *const c_char) -> *mut c_void {
+    unsafe { GetProcAddress(lib, cname) }
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn load_cuda_symbol(lib: *mut c_void, cname: *const c_char) -> *mut c_void {
+    unsafe { dlsym(lib, cname) }
+}
+
 macro_rules! load_sym {
     ($lib:expr, $name:literal, $ty:ty) => {{
         let cname = concat!($name, "\0");
-        let p = unsafe { GetProcAddress($lib, cname.as_ptr() as *const c_char) };
+        let p = unsafe { load_cuda_symbol($lib, cname.as_ptr() as *const c_char) };
         if p.is_null() {
             return Err(format!("Failed to load CUDA symbol: {}", $name));
         }
@@ -87,10 +128,7 @@ unsafe impl Sync for CudaApi {}
 
 impl CudaApi {
     pub fn load() -> Result<Self, String> {
-        let lib = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr() as *const c_char) };
-        if lib.is_null() {
-            return Err("Could not load nvcuda.dll — an NVIDIA GPU (GTX 16xx / RTX 20xx–50xx) with a Windows NVIDIA driver installed is required.".into());
-        }
+        let lib = unsafe { open_cuda_driver()? };
         Ok(Self {
             cuInit: load_sym!(lib, "cuInit", _),
             cuDeviceGetCount: load_sym!(lib, "cuDeviceGetCount", _),

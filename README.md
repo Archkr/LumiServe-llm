@@ -32,11 +32,11 @@ Tested on the exact same laptop, same session, and exact same `.gguf` model file
 
 ## System Requirements
 
-- **OS:** Windows 10 or Windows 11 (64-bit, Intel or AMD x86-64 CPU).
+- **OS:** Windows 10/11 or Linux (64-bit, Intel or AMD x86-64 CPU).
 - **GPU:** Any NVIDIA **GTX 16xx, RTX 20xx, RTX 30xx, RTX 40xx, or RTX 50xx** laptop or desktop GPU.
-- **NVIDIA Driver:** Any standard Windows NVIDIA driver from **2023 onward (GeForce 528+ / CUDA 12.0+)** — the prebuilt `.exe` embeds portable **PTX 8.0 (`sm_75`)** kernels, so it runs on older 2023/2024 laptops *and* auto-JITs natively onto newer RTX 40xx/50xx cards. *(No CUDA Toolkit needed to run the `.exe`.)*
-- **RAM:** 8 GB–128 GB (automatically scales to your real free VRAM & RAM while always keeping `>= 1.5–2 GB` free for Windows).
-- *(Not supported yet: CPU-only PCs without an NVIDIA GPU, AMD/Intel GPUs, Mac / Apple Silicon, Linux, or Windows on ARM.)*
+- **NVIDIA Driver:** Any standard Windows or Linux NVIDIA driver from **2023 onward (528+ / CUDA 12.0+)** — embeds portable **PTX (`sm_75`)** kernels, so it runs on older GPUs *and* auto-JITs natively onto newer RTX 40xx/50xx cards. *(No CUDA Toolkit needed at runtime.)*
+- **RAM:** 8 GB–128 GB (automatically scales to your real free VRAM & RAM while always keeping `>= 1.5–2 GB` free for your OS).
+- *(Not supported yet: CPU-only PCs without an NVIDIA GPU, AMD/Intel GPUs, Mac / Apple Silicon, or Windows on ARM.)*
 
 ---
 
@@ -81,8 +81,8 @@ curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingf
 
 **Prerequisites to build from source:**
 - [Rust](https://rustup.rs/) (`rustc >= 1.85`, edition 2024)
-- Visual Studio C++ Build Tools (MSVC)
-- [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
+- C/C++ toolchain: Visual Studio C++ Build Tools (MSVC) on Windows, or GCC/Clang on Linux
+- [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH`/`CUDA_HOME`, `/usr/local/cuda`, `/opt/cuda`, or `PATH`; falls back to `libnvrtc.so` on Linux)
 
 *(Tip: If you don't have CUDA Toolkit or Rust installed, skip Step 2 below and just drop `ferrous-llm-v0.3.0-win-x64.exe` from [Releases](https://github.com/rohitrppatil9188/ferrous-llm/releases/latest) into the cloned folder!)*
 
@@ -178,7 +178,7 @@ Because FerrousLLM is written **100% from scratch** (not a `llama.cpp` wrapper),
 ### Current Gaps / Not Supported Yet
 - **Architectures not yet implemented:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, and Vision/Multimodal (VL) / Pixtral image inputs (NemoChonk runs text-only). *(Unsupported models exit cleanly at load time with an error message.)*
 - **Quantizations not yet implemented:** I-quants (`IQ1`, `IQ2`, `IQ3`, `IQ4_XS` / `IQ4_NL`) and legacy `Q4_1` / `Q5_1`.
-- **Hardware / OS not yet supported:** Requires an NVIDIA GPU on 64-bit Windows (`nvcuda.dll`). No CPU-only fallback without an NVIDIA GPU, no AMD/Intel GPU backend, and no Linux / macOS / ARM builds yet.
+- **Hardware / OS not yet supported:** Requires an NVIDIA GPU on 64-bit Windows (`nvcuda.dll`) or Linux (`libcuda.so.1`). No CPU-only fallback without an NVIDIA GPU, no AMD/Intel GPU backend, and no macOS / ARM builds yet.
 - **Physical Testing Note:** The 4 GB benchmark table above was physically measured on an **NVIDIA RTX 3050 Laptop (4 GB VRAM) + 16 GB RAM**. Multi-shard **NemoChonk-Nano-95B-A7B (53.36 GB MXFP4)** + `serve` at **50K context (`DSA=active`)** was additionally verified on an **NVIDIA RTX 4070 Laptop (8 GB VRAM) + 32 GB RAM** (`3.5s` load, `6.46 GB` VRAM, `7.2–12.5 T/s` warm). Universal **PTX 8.0 (`sm_75`)** forward-compatibility targets GTX 16xx through RTX 50xx (`sm_120`).
 
 ---

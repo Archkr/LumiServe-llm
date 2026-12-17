@@ -6,6 +6,7 @@ pub const HW_RAM_BW_GBS: f64 = 14.62;
 pub const HW_PCIE_H2D_GBS: f64 = 7.80;
 pub const HW_NVME_QD8_GBS: f64 = 2.08;
 
+#[cfg(windows)]
 #[repr(C)]
 struct ProcessMemoryCounters {
     cb: u32,
@@ -20,6 +21,7 @@ struct ProcessMemoryCounters {
     peak_pagefile_usage: usize,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct MemoryStatusEx {
     dw_length: u32,
@@ -33,6 +35,7 @@ struct MemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
@@ -44,6 +47,7 @@ unsafe extern "system" {
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
 }
 
+#[cfg(windows)]
 pub fn get_process_ram_bytes() -> (usize, usize) {
     unsafe {
         let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
@@ -56,6 +60,7 @@ pub fn get_process_ram_bytes() -> (usize, usize) {
     }
 }
 
+#[cfg(windows)]
 pub fn get_system_ram_bytes() -> (u64, u64) {
     unsafe {
         let mut st = std::mem::zeroed::<MemoryStatusEx>();
@@ -66,6 +71,56 @@ pub fn get_system_ram_bytes() -> (u64, u64) {
             (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_kb(contents: &str, key: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(num_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = num_str.parse::<u64>() {
+                    return Some(kb.saturating_mul(1024));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_process_ram_bytes() -> (usize, usize) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (0, 0);
+    };
+    let rss = parse_proc_kb(&status, "VmRSS:").unwrap_or(0) as usize;
+    let hwm = parse_proc_kb(&status, "VmHWM:").unwrap_or(rss as u64) as usize;
+    (rss, hwm)
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_system_ram_bytes() -> (u64, u64) {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    };
+    let total = parse_proc_kb(&meminfo, "MemTotal:").unwrap_or(16 * 1024 * 1024 * 1024);
+    let avail = parse_proc_kb(&meminfo, "MemAvailable:").unwrap_or_else(|| {
+        let free = parse_proc_kb(&meminfo, "MemFree:").unwrap_or(0);
+        let buffers = parse_proc_kb(&meminfo, "Buffers:").unwrap_or(0);
+        let cached = parse_proc_kb(&meminfo, "Cached:").unwrap_or(0);
+        let sum = free.saturating_add(buffers).saturating_add(cached);
+        if sum > 0 { sum } else { 4 * 1024 * 1024 * 1024 }
+    });
+    (avail, total)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn get_process_ram_bytes() -> (usize, usize) {
+    (0, 0)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn get_system_ram_bytes() -> (u64, u64) {
+    (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
 }
 
 #[derive(Debug, Default, Clone)]

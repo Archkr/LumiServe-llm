@@ -668,8 +668,11 @@ fn auto_find_ple_split2(part1_path: &Path, explicit: Option<&str>) -> Option<Pat
     if let Some(parent) = part1_path.parent() {
         candidates.push(parent.join(&split2_name));
     }
-    candidates.push(PathBuf::from(r"F:\llm_models").join(&split2_name));
-    candidates.push(PathBuf::from(r"D:\llm_models").join(&split2_name));
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from(r"F:\llm_models").join(&split2_name));
+        candidates.push(PathBuf::from(r"D:\llm_models").join(&split2_name));
+    }
     candidates.into_iter().find(|p| p.exists())
 }
 
