@@ -125,6 +125,7 @@ pub struct GpuKernels {
     pub fn_gemv_f32: CuFunction,
     pub fn_gemv_f16: CuFunction,
     pub fn_gemv_bf16: CuFunction,
+    pub fn_gemv_bf16_b1: CuFunction,
 
     pub fn_rms_norm: CuFunction,
     pub fn_rms_norm_heads: CuFunction,
@@ -258,6 +259,7 @@ impl GpuKernels {
             fn_gemv_f32: ctx.get_fn(mod_gemv, "gemv_f32")?,
             fn_gemv_f16: ctx.get_fn(mod_gemv, "gemv_f16")?,
             fn_gemv_bf16: ctx.get_fn(mod_gemv, "gemv_bf16")?,
+            fn_gemv_bf16_b1: ctx.get_fn(mod_gemv, "gemv_bf16_b1")?,
 
             fn_rms_norm: ctx.get_fn(mod_ops, "rms_norm")?,
             fn_rms_norm_heads: ctx.get_fn(mod_ops, "rms_norm_heads")?,
@@ -927,9 +929,10 @@ impl GpuKernels {
                 GgmlType::Q8_0 => Some((self.fn_gemv_q8_0_b1, 8)),
                 GgmlType::Q2K => Some((self.fn_gemv_q2_k_b1, 4)),
                 GgmlType::Q3K => Some((self.fn_gemv_q3_k_b1, 4)),
+                GgmlType::BF16 => Some((self.fn_gemv_bf16_b1, 8)),
                 _ => None,
             } {
-                let mut p_x = x_q8_1_ptr;
+                let mut p_x = x_ptr;
                 let mut args: [*mut c_void; 7] = [
                     &mut p_w as *mut _ as *mut c_void,
                     &mut p_x as *mut _ as *mut c_void,
@@ -945,7 +948,7 @@ impl GpuKernels {
         }
         let mut p_x = x_ptr;
         let grid_x = ((n + 3) / 4) as u32;
-        if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q8_0) {
+        if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q8_0 | GgmlType::BF16) {
             let mut p_batch = batch;
             let mut args: [*mut c_void; 8] = [
                 &mut p_w as *mut _ as *mut c_void,

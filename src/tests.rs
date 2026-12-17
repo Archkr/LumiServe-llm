@@ -218,7 +218,7 @@ fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
     let d_xqb = GpuBuf::alloc(&cuda, cb * (k / 32) * 40).unwrap();
     let d_yb = GpuBuf::alloc(&cuda, cb * n * 4).unwrap();
     kernels.quantize_q8_1(&cuda, d_xb.ptr, d_xqb.ptr, k as i32, cb as i32, cuda.compute_stream).unwrap();
-    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q8_0] {
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q8_0, GgmlType::BF16] {
         let row_bytes = ty.row_bytes(k);
         let mut w_all = Vec::with_capacity(n * row_bytes);
         let mut ref_b = vec![0.0f32; cb * n];

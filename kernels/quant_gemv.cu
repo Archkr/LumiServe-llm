@@ -1574,7 +1574,9 @@ extern "C" __global__ void gemv_f16(
     }
 }
 
-extern "C" __global__ void gemv_bf16(
+// Fast 128-bit uint4 vectorized BF16 GEMV (B=1, 2 rows/warp = 8 rows/block, reads X once!)
+// Grid: ((N + 7) / 8, 1, 1), Block: 128
+extern "C" __global__ void gemv_bf16_b1(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
     float* __restrict__ Y,
@@ -1585,21 +1587,138 @@ extern "C" __global__ void gemv_bf16(
 ) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x << 3) + (warp_id << 1);
+    if (row0 >= N) return;
+    int row1 = row0 + 1;
+    bool has1 = (row1 < N);
+
+    const uint16_t* w_row0 = W + (size_t)row0 * K;
+    const uint16_t* w_row1 = W + (size_t)row1 * K;
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    if ((K & 7) == 0 && ((((size_t)W) & 15u) == 0) && ((((size_t)X) & 15u) == 0)) {
+        int k8 = K >> 3;
+        const uint4* w0_8 = reinterpret_cast<const uint4*>(w_row0);
+        const uint4* w1_8 = reinterpret_cast<const uint4*>(w_row1);
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        for (int i = lane; i < k8; i += 32) {
+            float4 xa = __ldg(&x4[i * 2]);
+            float4 xb = __ldg(&x4[i * 2 + 1]);
+            uint4 w0 = __ldg(&w0_8[i]);
+            uint4 w1 = has1 ? __ldg(&w1_8[i]) : make_uint4(0, 0, 0, 0);
+
+            acc0 = fmaf(__uint_as_float(w0.x << 16),         xa.x, acc0);
+            acc0 = fmaf(__uint_as_float(w0.x & 0xFFFF0000u), xa.y, acc0);
+            acc0 = fmaf(__uint_as_float(w0.y << 16),         xa.z, acc0);
+            acc0 = fmaf(__uint_as_float(w0.y & 0xFFFF0000u), xa.w, acc0);
+            acc0 = fmaf(__uint_as_float(w0.z << 16),         xb.x, acc0);
+            acc0 = fmaf(__uint_as_float(w0.z & 0xFFFF0000u), xb.y, acc0);
+            acc0 = fmaf(__uint_as_float(w0.w << 16),         xb.z, acc0);
+            acc0 = fmaf(__uint_as_float(w0.w & 0xFFFF0000u), xb.w, acc0);
+
+            if (has1) {
+                acc1 = fmaf(__uint_as_float(w1.x << 16),         xa.x, acc1);
+                acc1 = fmaf(__uint_as_float(w1.x & 0xFFFF0000u), xa.y, acc1);
+                acc1 = fmaf(__uint_as_float(w1.y << 16),         xa.z, acc1);
+                acc1 = fmaf(__uint_as_float(w1.y & 0xFFFF0000u), xa.w, acc1);
+                acc1 = fmaf(__uint_as_float(w1.z << 16),         xb.x, acc1);
+                acc1 = fmaf(__uint_as_float(w1.z & 0xFFFF0000u), xb.y, acc1);
+                acc1 = fmaf(__uint_as_float(w1.w << 16),         xb.z, acc1);
+                acc1 = fmaf(__uint_as_float(w1.w & 0xFFFF0000u), xb.w, acc1);
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            float xv = __ldg(&X[i]);
+            acc0 = fmaf(bf16_to_fp32(__ldg(&w_row0[i])), xv, acc0);
+            if (has1) acc1 = fmaf(bf16_to_fp32(__ldg(&w_row1[i])), xv, acc1);
+        }
+    }
+
+    acc0 = warp_reduce_sum(acc0);
+    if (has1) acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        if (bias) acc0 += bias[row0];
+        Y[row0] = add_to_y ? (Y[row0] + acc0) : acc0;
+        if (has1) {
+            if (bias) acc1 += bias[row1];
+            Y[row1] = add_to_y ? (Y[row1] + acc1) : acc1;
+        }
+    }
+}
+
+// Weight-reuse 8-token batched BF16 GEMM (128-bit uint4 loads, reads W ONCE per 8 tokens!)
+// Grid: ((N + 3) / 4, (B + 7) / 8, 1), Block: 128
+extern "C" __global__ void gemv_bf16(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y,
+    int B
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
     int row = (blockIdx.x << 2) + warp_id;
-    int b = blockIdx.y;
+    int b_tile = blockIdx.y * 8;
     if (row >= N) return;
 
+    int b_rem = B - b_tile;
+    if (b_rem > 8) b_rem = 8;
+
     const uint16_t* w_row = W + (size_t)row * K;
-    const float* x_vec = X + (size_t)b * K;
-    float acc = 0.0f;
-    for (int i = lane; i < K; i += 32) {
-        acc = fmaf(bf16_to_fp32(w_row[i]), x_vec[i], acc);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    if ((K & 7) == 0 && ((((size_t)W) & 15u) == 0) && ((((size_t)X) & 15u) == 0)) {
+        int k8 = K >> 3;
+        int k4 = K >> 2;
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
+        const float4* x4_base = reinterpret_cast<const float4*>(X) + (size_t)b_tile * k4;
+        for (int i = lane; i < k8; i += 32) {
+            uint4 w = __ldg(&w8[i]);
+            float f0 = __uint_as_float(w.x << 16);
+            float f1 = __uint_as_float(w.x & 0xFFFF0000u);
+            float f2 = __uint_as_float(w.y << 16);
+            float f3 = __uint_as_float(w.y & 0xFFFF0000u);
+            float f4 = __uint_as_float(w.z << 16);
+            float f5 = __uint_as_float(w.z & 0xFFFF0000u);
+            float f6 = __uint_as_float(w.w << 16);
+            float f7 = __uint_as_float(w.w & 0xFFFF0000u);
+            for (int bb = 0; bb < b_rem; ++bb) {
+                const float4* xb_ptr = x4_base + (size_t)bb * k4;
+                float4 xa = __ldg(&xb_ptr[i * 2]);
+                float4 xb = __ldg(&xb_ptr[i * 2 + 1]);
+                float a = acc[bb];
+                a = fmaf(f0, xa.x, a);
+                a = fmaf(f1, xa.y, a);
+                a = fmaf(f2, xa.z, a);
+                a = fmaf(f3, xa.w, a);
+                a = fmaf(f4, xb.x, a);
+                a = fmaf(f5, xb.y, a);
+                a = fmaf(f6, xb.z, a);
+                a = fmaf(f7, xb.w, a);
+                acc[bb] = a;
+            }
+        }
+    } else {
+        for (int i = lane; i < K; i += 32) {
+            float wf = bf16_to_fp32(__ldg(&w_row[i]));
+            for (int bb = 0; bb < b_rem; ++bb) {
+                acc[bb] = fmaf(wf, __ldg(&X[(size_t)(b_tile + bb) * K + i]), acc[bb]);
+            }
+        }
     }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        if (bias) acc += bias[row];
-        size_t idx = (size_t)b * N + row;
-        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+
+    float bv = bias ? bias[row] : 0.0f;
+    for (int bb = 0; bb < b_rem; ++bb) {
+        float v = warp_reduce_sum(acc[bb]);
+        if (lane == 0) {
+            v += bv;
+            size_t idx = (size_t)(b_tile + bb) * N + row;
+            Y[idx] = add_to_y ? (Y[idx] + v) : v;
+        }
     }
 }
 

@@ -398,6 +398,7 @@ struct NemoMtpBlock {
     k_cache: GpuBuf,
     v_cache: GpuBuf,
     kv_pos: usize,
+    vram_cache: VramExpertCache,
     ram_cache: RamExpertCache,
     nvme_reader: MultiShardNvmeReader,
 }
@@ -477,7 +478,7 @@ impl NemoScratch {
     ) -> Result<Self, String> {
         let b = max_batch;
         let sb = spec_batch;
-        let mtp_b = if load_mtp && cfg.has_mtp { sb } else { 1 };
+        let mtp_b = if load_mtp && cfg.has_mtp { b } else { 1 };
         let dsa_chunk = 16usize.min(b);
         let q8 = 40usize;
         let attn_dim = cfg.n_heads * cfg.head_dim; // 4096
@@ -1112,7 +1113,27 @@ impl NemoChonkModel {
             cuda.memset_zero(k_cache.ptr, k_cache.bytes)?;
             cuda.memset_zero(v_cache.ptr, v_cache.bytes)?;
 
-            let mtp_ram_budget = (ram_budget / 10).clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+            let rem_vram_now = vram_budget.saturating_sub(cuda.allocated_bytes());
+            let mtp_vram_budget = if rem_vram_now >= 4 * 1024 * 1024 * 1024 {
+                (rem_vram_now / 10).min(1700 * 1024 * 1024)
+            } else {
+                0
+            };
+            let mtp_vram_cache = VramExpertCache::new(
+                &cuda,
+                mtp_vram_budget,
+                0,
+                locs[0].up_bytes,
+                locs[0].down_bytes,
+                1,
+                cfg.n_experts,
+            )?;
+            let mtp_ram_cap = if ram_budget >= 16 * 1024 * 1024 * 1024 {
+                2048 * 1024 * 1024
+            } else {
+                512 * 1024 * 1024
+            };
+            let mtp_ram_budget = (ram_budget / 8).clamp(128 * 1024 * 1024, mtp_ram_cap);
             let mtp_ram_cache = RamExpertCache::new(
                 mtp_ram_budget,
                 0,
@@ -1123,8 +1144,10 @@ impl NemoChonkModel {
             mtp_ram_reserved = mtp_ram_cache.total_bytes();
             let mtp_nvme = MultiShardNvmeReader::open_all(&gguf.shard_paths, 0)?;
             eprintln!(
-                "[mtp]  Loaded built-in blk.{} MTP head ({} RAM expert slots = {:.1} MiB)",
+                "[mtp]  Loaded built-in blk.{} MTP head ({} VRAM slots = {:.1} MiB | {} RAM slots = {:.1} MiB)",
                 il,
+                mtp_vram_cache.num_slots,
+                mtp_vram_cache.pool_bytes as f64 / 1048576.0,
                 mtp_ram_cache.capacity_slots(),
                 mtp_ram_reserved as f64 / 1048576.0,
             );
@@ -1158,6 +1181,7 @@ impl NemoChonkModel {
                 k_cache,
                 v_cache,
                 kv_pos: 0,
+                vram_cache: mtp_vram_cache,
                 ram_cache: mtp_ram_cache,
                 nvme_reader: mtp_nvme,
             })
@@ -2536,6 +2560,7 @@ impl NemoChonkModel {
         reused: usize,
         greedy_gpu_only: bool,
         compute_logits: bool,
+        use_mtp: bool,
         on_prefill: &mut P,
     ) -> Result<(Option<u32>, bool), String>
     where
@@ -2543,7 +2568,7 @@ impl NemoChonkModel {
     {
         let ll = self.ll_scratch.take().ok_or_else(|| "LongPrefillScratch not allocated".to_string())?;
         let res = self.forward_long_prefill_inner(
-            &ll, tokens, win_base, total_delta, reused, greedy_gpu_only, compute_logits, on_prefill,
+            &ll, tokens, win_base, total_delta, reused, greedy_gpu_only, compute_logits, use_mtp, on_prefill,
         );
         self.ll_scratch = Some(ll);
         res
@@ -2559,6 +2584,7 @@ impl NemoChonkModel {
         reused: usize,
         greedy_gpu_only: bool,
         compute_logits: bool,
+        use_mtp: bool,
         on_prefill: &mut P,
     ) -> Result<(Option<u32>, bool), String>
     where
@@ -3067,9 +3093,56 @@ impl NemoChonkModel {
             }
         }
 
-        // 3. Commit window tokens + compute logits for final token if this is the last window!
+        // 3. Commit window tokens + batched MTP KV-only catchup (0 MoE / 0 NVMe!) + final logits!
         self.kv_pos = start_pos + win_len;
         self.tok_history.extend_from_slice(tokens);
+
+        if use_mtp && self.mtp.is_some() {
+            let dim_bytes = dim * 4;
+            let mut dummy_stats = RunStats::default();
+            let mut m_off = 0usize;
+            while m_off < win_len {
+                let b = (win_len - m_off).min(mb);
+                let b_i32 = b as i32;
+                let n_floats = b * stride_s;
+                let stage_slice = unsafe {
+                    std::slice::from_raw_parts_mut(ll.h_streams_stage.ptr as *mut f32, n_floats)
+                };
+                stage_slice.copy_from_slice(&streams_host[m_off * stride_s..m_off * stride_s + n_floats]);
+                self.cuda.h2d_async(self.scratch.streams.ptr, ll.h_streams_stage.ptr, n_floats * 4, stream)?;
+                self.kernels.nc_hc_read_rms_q8_1(
+                    &self.cuda, self.scratch.streams.ptr,
+                    self.hc_head_read.ptr, self.output_norm.ptr,
+                    self.scratch.h_nextn.ptr, 0,
+                    dim as i32, hc as i32, self.cfg.rms_eps, b_i32, stream,
+                )?;
+                self.cuda.d2d_async(self.scratch.mtp_attn_res.ptr, self.scratch.pending_h.ptr, dim_bytes, stream)?;
+                if b > 1 {
+                    self.cuda.d2d_async(
+                        self.scratch.mtp_attn_res.ptr + dim_bytes as u64,
+                        self.scratch.h_nextn.ptr,
+                        (b - 1) * dim_bytes,
+                        stream,
+                    )?;
+                }
+                self.cuda.d2d_async(
+                    self.scratch.pending_h.ptr,
+                    self.scratch.h_nextn.ptr + ((b - 1) * dim_bytes) as u64,
+                    dim_bytes,
+                    stream,
+                )?;
+                self.cuda.sync_stream(stream)?;
+                let _ = self.forward_mtp_tokens(
+                    &tokens[m_off..m_off + b],
+                    self.scratch.mtp_attn_res.ptr,
+                    start_pos + m_off,
+                    false,
+                    &mut dummy_stats,
+                )?;
+                self.cuda.sync_stream(stream)?;
+                m_off += b;
+            }
+        }
 
         if !compute_logits {
             if !on_prefill(win_base + win_len, total_delta, reused) {
@@ -3234,6 +3307,9 @@ impl NemoChonkModel {
             };
             self.kernels.gemv(&self.cuda, m.moe.router.ty, m.moe.router.buf.ptr, sc_f32, sc_q8, self.scratch.router.ptr, 0, n_exp as i32, dim as i32, b_i32, false, stream)?;
             self.kernels.gemv(&self.cuda, m.moe.latent_down.ty, m.moe.latent_down.buf.ptr, sc_f32, sc_q8, self.scratch.latent_in.ptr, 0, latent as i32, dim as i32, b_i32, false, stream)?;
+            if m.moe.up_ty.uses_q8_1_gpu() {
+                self.kernels.quantize_q8_1(&self.cuda, self.scratch.latent_in.ptr, self.scratch.latent_in_q8.ptr, latent as i32, b_i32, stream)?;
+            }
             self.cuda.d2h_async(self.scratch.h_router.ptr, self.scratch.router.ptr, b_cnt * n_exp * 4, stream)?;
             self.cuda.d2h_async(self.scratch.h_latent_in.ptr, self.scratch.latent_in.ptr, b_cnt * latent * 4, stream)?;
 
@@ -3241,11 +3317,12 @@ impl NemoChonkModel {
             let sh_q8 = if m.moe.shexp_down.ty.uses_q8_1_gpu() { self.scratch.ffn_mid_q8.ptr } else { 0 };
             self.kernels.nc_clamped_relu2_q8_1(&self.cuda, self.scratch.ffn_mid.ptr, self.scratch.ffn_mid.ptr, sh_q8, m.moe.exp_ffn_dim as i32, self.cfg.relu_clamp, b_i32, stream)?;
             self.kernels.gemv(&self.cuda, m.moe.shexp_down.ty, m.moe.shexp_down.buf.ptr, self.scratch.ffn_mid.ptr, sh_q8, self.scratch.shexp_out.ptr, 0, dim as i32, m.moe.exp_ffn_dim as i32, b_i32, false, stream)?;
+            self.kernels.vec_zero(&self.cuda, self.scratch.latent_acc.ptr, (b_cnt * latent) as i32, stream)?;
             (m.moe.exp_ffn_dim, m.moe.up_ty, m.moe.down_ty)
         };
         self.cuda.sync_stream(stream)?;
 
-        // 5. Run MTP routed experts via dedicated RAM+NVMe cache on CPU
+        // 5. Run MTP routed experts via Tier-0 VRAM + Tier-1 RAM + Tier-2 NVMe!
         let expert_routes = {
             let m = self.mtp.as_ref().unwrap();
             route_nemochonk_topk(
@@ -3259,24 +3336,36 @@ impl NemoChonkModel {
                 self.cfg.expert_weights_scale,
             )
         };
+        let mut gpu_jobs: Vec<(usize, VramExpertPtrs, Vec<(usize, f32)>)> = Vec::new();
+        let mut ram_hits: Vec<(usize, usize, Vec<(usize, f32)>)> = Vec::new();
+        let mut misses: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        let mut prot: Vec<usize> = Vec::new();
         {
             let m = self.mtp.as_mut().unwrap();
-            let mut ram_hits: Vec<(usize, usize, Vec<(usize, f32)>)> = Vec::new();
-            let mut misses: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
-            let mut prot: Vec<usize> = Vec::new();
+            m.vram_cache.begin_step(&self.cuda)?;
             for (eid, routes) in expert_routes {
-                let key = ExpertKey { layer: self.cfg.n_layers as u16, expert: eid as u16 };
-                if let Some(slot) = m.ram_cache.touch(key) {
+                let key = ExpertKey { layer: 0, expert: eid as u16 };
+                m.vram_cache.record_hit(key);
+                if let Some(ptrs) = m.vram_cache.get(key) {
+                    gpu_jobs.push((eid, ptrs, routes));
+                } else if let Some(slot) = m.ram_cache.touch(key) {
                     prot.push(slot);
                     ram_hits.push((eid, slot, routes));
                 } else {
                     misses.push((eid, routes));
                 }
             }
+        }
+        if !gpu_jobs.is_empty() {
+            self.launch_gpu_latent_moe_jobs(up_ty, down_ty, effn, b_cnt, &gpu_jobs)?;
+        }
+        let has_cpu = !ram_hits.is_empty() || !misses.is_empty();
+        {
+            let m = self.mtp.as_mut().unwrap();
             if !misses.is_empty() {
                 let mut m_slots = Vec::with_capacity(misses.len());
                 for &(eid, _) in &misses {
-                    let key = ExpertKey { layer: self.cfg.n_layers as u16, expert: eid as u16 };
+                    let key = ExpertKey { layer: 0, expert: eid as u16 };
                     let slot = m.ram_cache.alloc_slot(key, &prot);
                     prot.push(slot);
                     m_slots.push(slot);
@@ -3307,19 +3396,46 @@ impl NemoChonkModel {
                     ram_hits.push((eid, m_slots[k], routes));
                 }
             }
-            Self::run_cpu_latent_moe_jobs(
-                &self.cpu_pool, &m.ram_cache, &m.moe.expert_locs,
-                up_ty, down_ty, latent, effn, self.cfg.relu_clamp, b_cnt,
-                self.scratch.h_latent_in.as_f32_slice(), &mut self.cpu_q8_x, &mut self.cpu_q8_mid,
-                &mut self.cpu_mid, self.scratch.h_latent_delta.as_f32_mut_slice(),
-                &ram_hits, true, true,
-            );
+            if has_cpu {
+                Self::run_cpu_latent_moe_jobs(
+                    &self.cpu_pool, &m.ram_cache, &m.moe.expert_locs,
+                    up_ty, down_ty, latent, effn, self.cfg.relu_clamp, b_cnt,
+                    self.scratch.h_latent_in.as_f32_slice(), &mut self.cpu_q8_x, &mut self.cpu_q8_mid,
+                    &mut self.cpu_mid, self.scratch.h_latent_delta.as_f32_mut_slice(),
+                    &ram_hits, true, true,
+                );
+                // Promote hot MTP experts from RAM into dedicated MTP Tier-0 VRAM cache!
+                if m.vram_cache.num_slots > 0 {
+                    for &(eid, slot, _) in &ram_hits {
+                        let key = ExpertKey { layer: 0, expert: eid as u16 };
+                        let loc = m.moe.expert_locs[eid];
+                        let (_, u_sl, d_sl) = m.ram_cache.slot_slices_sized(slot, 0, loc.up_bytes, loc.down_bytes);
+                        if let Ok((true, evicted)) = m.vram_cache.maybe_promote_or_swap(&self.cuda, key, &[], u_sl, d_sl) {
+                            if let Some(ev_key) = evicted {
+                                m.vram_cache.sync_copy_stream(&self.cuda)?;
+                                let ev_loc = m.moe.expert_locs[ev_key.expert as usize];
+                                let (_, ev_u, ev_d) = m.vram_cache.demote_slices(0, ev_loc.up_bytes, ev_loc.down_bytes);
+                                m.ram_cache.replace_slot_with_demoted(slot, key, ev_key, &[], ev_u, ev_d);
+                            } else {
+                                m.ram_cache.remove(key);
+                            }
+                        }
+                    }
+                }
+            }
             m.kv_pos = mtp_start_pos + b_cnt;
         }
 
-        // 6. H2D latent_delta -> RMSNorm(routed_norm) -> latent_up -> + shexp_out + mtp_attn_res -> shared_head_norm -> lm_head!
+        // 6. Merge GPU + CPU latent_acc -> RMSNorm(routed_norm) -> latent_up -> + shexp_out + mtp_attn_res -> shared_head_norm -> lm_head!
         let m = self.mtp.as_ref().unwrap();
-        self.cuda.h2d_async(self.scratch.latent_acc.ptr, self.scratch.h_latent_delta.ptr, b_cnt * latent * 4, stream)?;
+        if has_cpu {
+            if gpu_jobs.is_empty() {
+                self.cuda.h2d_async(self.scratch.latent_acc.ptr, self.scratch.h_latent_delta.ptr, b_cnt * latent * 4, stream)?;
+            } else {
+                self.cuda.h2d_async(self.scratch.moe_tmp.ptr, self.scratch.h_latent_delta.ptr, b_cnt * latent * 4, stream)?;
+                self.kernels.vec_add(&self.cuda, self.scratch.latent_acc.ptr, self.scratch.moe_tmp.ptr, (b_cnt * latent) as i32, stream)?;
+            }
+        }
         let lu_q8 = if m.moe.latent_up.ty.uses_q8_1_gpu() { self.scratch.latent_norm_q8.ptr } else { 0 };
         if lu_q8 != 0 {
             self.kernels.rms_norm_and_q8_1(
@@ -3464,7 +3580,6 @@ impl NemoChonkModel {
         let mut first_tok = 0u32;
         let use_layer_prefill = self.ll_scratch.is_some()
             && self.all_moe_mxfp4
-            && !use_mtp
             && delta_tokens.len() > self.scratch.max_batch;
 
         if use_layer_prefill {
@@ -3481,6 +3596,7 @@ impl NemoChonkModel {
                     reused,
                     greedy_fast && is_last,
                     is_last,
+                    use_mtp,
                     &mut on_prefill,
                 )?;
                 if aborted {
@@ -3510,11 +3626,11 @@ impl NemoChonkModel {
                 let is_last = end == delta_tokens.len();
                 let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, is_last, &mut stats)?;
                 if use_mtp {
-                    // Feed MTP KV catchup in sub-chunks of `spec_batch`!
+                    // Feed MTP KV catchup in full `max_batch` chunks!
                     let stream = self.cuda.compute_stream;
                     let mut m0 = 0usize;
                     while m0 < chunk.len() {
-                        let m1 = (m0 + self.scratch.spec_batch).min(chunk.len());
+                        let m1 = (m0 + self.scratch.max_batch).min(chunk.len());
                         let sub = &chunk[m0..m1];
                         self.cuda.d2d_async(self.scratch.mtp_attn_res.ptr, self.scratch.pending_h.ptr, dim_bytes, stream)?;
                         if sub.len() > 1 {
@@ -3848,6 +3964,7 @@ impl Drop for NemoChonkModel {
             m.moe.free_with(&self.cuda);
             m.k_cache.free_with(&self.cuda);
             m.v_cache.free_with(&self.cuda);
+            m.vram_cache.free_with(&self.cuda);
         }
     }
 }
