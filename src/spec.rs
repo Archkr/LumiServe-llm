@@ -6,9 +6,17 @@ use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecSampling {
+    Greedy,
+    Probabilistic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecMode {
     None,
     Ngram { n: usize, k: usize },
+    NgramMod { n_match: usize, n_min: usize, n_max: usize },
+    NgramThenMtp { n_match: usize, k_ngram: usize, k_mtp: usize },
     Draft { k: usize },
     Mtp { k: usize },
     DFlash2 { k: usize },
@@ -41,6 +49,57 @@ pub fn propose_ngram(history: &[u32], n: usize, k: usize) -> Vec<u32> {
         try_n -= 1;
     }
     Vec::new()
+}
+
+/// Long-range `ngram-mod` lookup (inspired by llama.cpp `--spec-type ngram-mod`):
+/// searches for exact suffix matches of length `n_match` (stepping down to 4) and
+/// drafts up to `n_max` continuation tokens when at least `n_min` tokens are available.
+/// Uses a fast FNV-1a rolling anchor hash to skip non-matching regions quickly.
+pub fn propose_ngram_mod(history: &[u32], n_match: usize, n_min: usize, n_max: usize) -> Vec<u32> {
+    if n_max == 0 || history.len() < 6 {
+        return Vec::new();
+    }
+    let min_out = n_min.min(n_max).max(1);
+    let mut try_n = n_match.clamp(4, history.len().saturating_sub(2));
+    let min_n = 4usize.min(try_n);
+    while try_n >= min_n {
+        if history.len() > try_n + min_out {
+            let needle = &history[history.len() - try_n..];
+            let end_search = history.len() - try_n - min_out;
+            // Anchor on the last 4 tokens of `needle` (FNV-1a) for fast scanning over long histories.
+            let anchor_len = 4.min(try_n);
+            let anchor = &needle[try_n - anchor_len..];
+            let mut pos = end_search + 1;
+            while pos > 0 {
+                pos -= 1;
+                if &history[pos + try_n - anchor_len..pos + try_n] == anchor
+                    && &history[pos..pos + try_n] == needle
+                {
+                    let start = pos + try_n;
+                    let avail = (history.len() - start).min(n_max);
+                    if avail >= min_out {
+                        return history[start..start + avail].to_vec();
+                    }
+                }
+            }
+        }
+        if try_n <= min_n {
+            break;
+        }
+        // Step down cleanly: try_n -> half -> min_n to avoid O(n_match * L) scans
+        let next = (try_n / 2).max(min_n);
+        try_n = if next < try_n { next } else { break };
+    }
+    Vec::new()
+}
+
+/// Chained lookup: tries long-range `ngram-mod` first, then falls back to short `ngram`.
+pub fn propose_ngram_chained(history: &[u32], n_match: usize, k_ngram: usize) -> Vec<u32> {
+    let long = propose_ngram_mod(history, n_match, 2.min(k_ngram), k_ngram);
+    if !long.is_empty() {
+        return long;
+    }
+    propose_ngram(history, 4, k_ngram.min(8))
 }
 
 /// Unified high-throughput generation loop supporting:
@@ -138,7 +197,7 @@ pub fn generate_incremental_abortable(
     // 1. Prompt Prefill (batched in chunks up to max_batch)
     let t_prompt = Instant::now();
     let max_b = target.scratch.max_batch;
-    let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
+    let greedy_fast = sampler.cfg.is_greedy_fast();
     let mut first_tok: u32 = 0;
 
     let mut idx = 0;
@@ -222,11 +281,21 @@ pub fn generate_incremental_abortable(
         }
 
         // Propose draft tokens if speculation is enabled
+        let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
+        let use_prob_verify = !greedy_fast && matches!(spec_mode, SpecMode::Draft { .. });
         let proposed: Vec<u32> = match spec_mode {
             SpecMode::None | SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. } => Vec::new(),
             SpecMode::Ngram { n, k } => {
                 let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
                 propose_ngram(history, n, cap)
+            }
+            SpecMode::NgramMod { n_match, n_min, n_max } => {
+                let cap = n_max.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
+                propose_ngram_mod(history, n_match, n_min.min(cap), cap)
+            }
+            SpecMode::NgramThenMtp { n_match, k_ngram, .. } => {
+                let cap = k_ngram.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
+                propose_ngram_chained(history, n_match, cap)
             }
             SpecMode::Draft { k } => {
                 if let Some(d) = draft.as_deref_mut() {
@@ -247,11 +316,18 @@ pub fn generate_incremental_abortable(
                         if d.kv.pos + 1 >= d.kv.max_seq {
                             break;
                         }
-                        let (next_d, _) = d.forward_tokens(&[dt], true, true, &mut d_stats)?;
-                        let nt = next_d.unwrap_or_else(|| {
+                        let (next_d, _) = d.forward_tokens(&[dt], true, !use_prob_verify, &mut d_stats)?;
+                        let nt = if use_prob_verify {
                             let lg = d.logits_row_mut(0);
-                            sampler.sample(lg, history)
-                        });
+                            let (t, dist) = sampler.sample_with_dist(lg, history);
+                            draft_dists.push(dist);
+                            t
+                        } else {
+                            next_d.unwrap_or_else(|| {
+                                let lg = d.logits_row_mut(0);
+                                sampler.sample(lg, history)
+                            })
+                        };
                         props.push(nt);
                         dt = nt;
                         if target.tokenizer.is_stop(nt) {
@@ -314,13 +390,22 @@ pub fn generate_incremental_abortable(
             let mut stopped = false;
 
             for i in 0..m {
-                let target_tok = if greedy_fast {
-                    target.argmax_row(i)
+                let (accepted_tok, rejected_tok) = if greedy_fast {
+                    let target_tok = target.argmax_row(i);
+                    if target_tok == proposed[i] { (Some(target_tok), None) } else { (None, Some(target_tok)) }
+                } else if use_prob_verify && i < draft_dists.len() {
+                    let logits = target.logits_row_mut(i);
+                    let p_target = sampler.build_distribution(logits, history);
+                    match sampler.verify_probabilistic(&p_target, proposed[i], &draft_dists[i]) {
+                        Ok(t) => (Some(t), None),
+                        Err(corr) => (None, Some(corr)),
+                    }
                 } else {
                     let logits = target.logits_row_mut(i);
-                    sampler.sample(logits, history)
+                    let target_tok = sampler.sample(logits, history);
+                    if target_tok == proposed[i] { (Some(target_tok), None) } else { (None, Some(target_tok)) }
                 };
-                if target_tok == proposed[i] {
+                if let Some(target_tok) = accepted_tok {
                     accepted += 1;
                     history.push(target_tok);
                     generated.push(target_tok);
@@ -331,7 +416,7 @@ pub fn generate_incremental_abortable(
                         break;
                     }
                 } else {
-                    final_next = Some(target_tok);
+                    final_next = rejected_tok;
                     break;
                 }
             }

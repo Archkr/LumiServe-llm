@@ -18,6 +18,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::disk_cache::{DiskPromptCache, StateCheckpointRing};
+use crate::grammar::{JsonConstraint, parse_tool_calls};
 use crate::model::{LlmModel, ModelArch};
 use crate::nemochonk::NemoChonkModel;
 use crate::profiler::RunStats;
@@ -50,6 +52,12 @@ pub struct ServerConfig {
     pub default_think: Option<bool>,
     pub spec_mode: SpecMode,
     pub reasoning_format: ReasoningFormat,
+    pub reasoning_preserve: bool,
+    pub reasoning_budget: Option<usize>,
+    pub reasoning_budget_message: Option<String>,
+    pub cache_disk: Option<DiskPromptCache>,
+    pub ctx_checkpoints: usize,
+    pub checkpoint_min_step: usize,
 }
 
 pub enum ServeEngine {
@@ -308,6 +316,45 @@ impl JsonValue {
         match self {
             JsonValue::Array(a) => Some(a.as_slice()),
             _ => None,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        match self {
+            JsonValue::Null => "null".to_string(),
+            JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            JsonValue::Number(n) => {
+                if n.is_finite() {
+                    if n.fract() == 0.0 && n.abs() < 1e15 {
+                        format!("{}", *n as i64)
+                    } else {
+                        format!("{n}")
+                    }
+                } else {
+                    "null".to_string()
+                }
+            }
+            JsonValue::String(s) => json_quote(s),
+            JsonValue::Array(arr) => {
+                let mut out = String::from("[");
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    out.push_str(&v.to_json_string());
+                }
+                out.push(']');
+                out
+            }
+            JsonValue::Object(entries) => {
+                let mut out = String::from("{");
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    out.push_str(&json_quote(k));
+                    out.push(':');
+                    out.push_str(&v.to_json_string());
+                }
+                out.push('}');
+                out
+            }
         }
     }
 }
@@ -1081,6 +1128,9 @@ fn parse_sampler_and_limits(
     if let Some(k) = req.get("top_k").and_then(|v| v.as_i64()) {
         sc.top_k = if k <= 0 { usize::MAX } else { k as usize };
     }
+    if let Some(mp) = req.get("min_p").and_then(|v| v.as_f64()) {
+        sc.min_p = (mp as f32).clamp(0.0, 1.0);
+    }
     if let Some(rp) = req
         .get("repeat_penalty")
         .or_else(|| req.get("repetition_penalty"))
@@ -1092,6 +1142,34 @@ fn parse_sampler_and_limits(
         if rln > 0 {
             sc.repeat_last_n = rln as usize;
         }
+    }
+    if let Some(pp) = req.get("presence_penalty").and_then(|v| v.as_f64()) {
+        sc.presence_penalty = (pp as f32).clamp(-2.0, 2.0);
+    }
+    if let Some(fp) = req.get("frequency_penalty").and_then(|v| v.as_f64()) {
+        sc.frequency_penalty = (fp as f32).clamp(-2.0, 2.0);
+    }
+    if let Some(dm) = req.get("dry_multiplier").and_then(|v| v.as_f64()) {
+        sc.dry_multiplier = (dm as f32).max(0.0);
+    }
+    if let Some(db) = req.get("dry_base").and_then(|v| v.as_f64()) {
+        sc.dry_base = (db as f32).max(1.01);
+    }
+    if let Some(dal) = req.get("dry_allowed_length").and_then(|v| v.as_i64()) {
+        if dal >= 0 {
+            sc.dry_allowed_length = dal as usize;
+        }
+    }
+    if let Some(dpln) = req.get("dry_penalty_last_n").and_then(|v| v.as_i64()) {
+        if dpln > 0 {
+            sc.dry_penalty_last_n = dpln as usize;
+        }
+    }
+    if let Some(xp) = req.get("xtc_probability").and_then(|v| v.as_f64()) {
+        sc.xtc_probability = (xp as f32).clamp(0.0, 1.0);
+    }
+    if let Some(xt) = req.get("xtc_threshold").and_then(|v| v.as_f64()) {
+        sc.xtc_threshold = (xt as f32).clamp(0.0, 1.0);
     }
     if let Some(seed_val) = req.get("seed").and_then(|v| v.as_i64()) {
         if seed_val >= 0 {
@@ -1299,11 +1377,132 @@ fn log_request_stats(
 // Endpoint Handlers
 // ============================================================================
 
+fn strip_inline_think(text: &str) -> String {
+    let mut out = text.to_string();
+    for (open, close) in [("[THINK]", "[/THINK]"), ("<think>", "</think>")] {
+        while let Some(s) = out.find(open) {
+            if let Some(e_rel) = out[s + open.len()..].find(close) {
+                let end = s + open.len() + e_rel + close.len();
+                out.replace_range(s..end, "");
+            } else {
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    out.trim_start().to_string()
+}
+
+fn parse_response_format_constraint(req: &JsonValue) -> Option<JsonConstraint> {
+    let rf = req.get("response_format")?;
+    let rtype = rf.get("type").and_then(|v| v.as_str())?;
+    match rtype {
+        "json_object" => Some(JsonConstraint::json_object()),
+        "json_schema" => {
+            let schema = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .cloned()
+                .or_else(|| rf.get("schema").cloned())?;
+            Some(JsonConstraint::from_schema(schema))
+        }
+        _ => None,
+    }
+}
+
+fn try_restore_checkpoint_or_disk(
+    engine: &mut ServeEngine,
+    prompt_tokens: &[u32],
+    cfg: &ServerConfig,
+    checkpoints: &StateCheckpointRing,
+) {
+    let ServeEngine::NemoChonk(ref mut m) = *engine else {
+        return;
+    };
+    // Only look up checkpoints/disk when the live RAM prefix won't match.
+    let live_matches = m.kv_pos > 0 && prompt_tokens.len() > m.kv_pos;
+    if live_matches {
+        return;
+    }
+    if let Some(cp) = checkpoints.find_best_prefix(prompt_tokens) {
+        if m.import_state_bytes(&cp.tokens, &cp.state_bytes).is_ok() {
+            eprintln!("[ckpt] Restored in-RAM state checkpoint at {} tokens", cp.tokens.len());
+            return;
+        }
+    }
+    if let Some(ref dc) = cfg.cache_disk {
+        if let Some(cp) = dc.load_best_prefix(&cfg.model_id, prompt_tokens) {
+            if m.import_state_bytes(&cp.tokens, &cp.state_bytes).is_ok() {
+                eprintln!("[cdisk] Restored disk prompt cache at {} tokens", cp.tokens.len());
+            }
+        }
+    }
+}
+
+fn maybe_save_checkpoint_and_disk(
+    engine: &ServeEngine,
+    prompt_tokens: &[u32],
+    gen_tokens: &[u32],
+    cfg: &ServerConfig,
+    checkpoints: &mut StateCheckpointRing,
+) {
+    let ServeEngine::NemoChonk(ref m) = *engine else {
+        return;
+    };
+    let need_ckpt = checkpoints.should_snapshot(m.kv_pos);
+    let need_disk = cfg
+        .cache_disk
+        .as_ref()
+        .map(|dc| m.kv_pos >= dc.min_tokens())
+        .unwrap_or(false);
+    if !need_ckpt && !need_disk {
+        return;
+    }
+    let mut full = Vec::with_capacity(prompt_tokens.len() + gen_tokens.len());
+    full.extend_from_slice(prompt_tokens);
+    full.extend_from_slice(gen_tokens);
+    if full.len() < m.kv_pos {
+        return;
+    }
+    full.truncate(m.kv_pos);
+    if let Ok(state_bytes) = m.export_state_bytes() {
+        if need_disk {
+            if let Some(ref dc) = cfg.cache_disk {
+                match dc.save(&cfg.model_id, &full, &state_bytes) {
+                    Ok(true) => eprintln!("[cdisk] Saved {} tok ({:.1} MiB)", full.len(), state_bytes.len() as f64 / 1048576.0),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("[cdisk] Save error: {e}"),
+                }
+            }
+        }
+        if need_ckpt {
+            eprintln!("[ckpt] Saved in-RAM state checkpoint at {} tokens ({:.1} MiB)", full.len(), state_bytes.len() as f64 / 1048576.0);
+            checkpoints.push(full, state_bytes);
+        }
+    }
+}
+
+fn format_tool_calls_json(calls: &[crate::grammar::ParsedToolCall]) -> String {
+    let mut out = String::from("[");
+    for (i, c) in calls.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&format!(
+            "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+            json_quote(&c.id),
+            json_quote(&c.name),
+            json_quote(&c.arguments),
+        ));
+    }
+    out.push(']');
+    out
+}
+
 fn handle_chat_completions(
     stream: &mut TcpStream,
     body: &[u8],
     engine: &mut ServeEngine,
     cfg: &ServerConfig,
+    checkpoints: &mut StateCheckpointRing,
 ) {
     let body_str = match std::str::from_utf8(body) {
         Ok(s) => s,
@@ -1320,13 +1519,32 @@ fn handle_chat_completions(
         }
     };
 
-    let (messages, image_sources) = match parse_messages_mm(&req_json) {
+    let (mut messages, image_sources) = match parse_messages_mm(&req_json) {
         Ok(m) => m,
         Err(e) => {
             write_error(stream, 400, "Bad Request", &e, "invalid_request_error");
             return;
         }
     };
+    if !cfg.reasoning_preserve {
+        for msg in &mut messages {
+            if msg.role == "assistant" {
+                msg.reasoning_content = None;
+                msg.content = strip_inline_think(&msg.content);
+            }
+        }
+    }
+    let has_tools = req_json
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let _json_constraint = parse_response_format_constraint(&req_json);
+    let req_reasoning_budget = req_json
+        .get("reasoning_budget")
+        .and_then(|v| v.as_i64())
+        .and_then(|n| if n >= 0 { Some(n as usize) } else { None })
+        .or(cfg.reasoning_budget);
 
     let (req_id, seq_num) = next_req_id("chatcmpl");
     let created = unix_timestamp();
@@ -1375,6 +1593,9 @@ fn handle_chat_completions(
     let mut utf8 = Utf8Streamer::new();
     let mut stop_filter = StopFilter::new(stop_seqs);
     let mut splitter = ReasoningSplitter::new(cfg.reasoning_format, opens_think);
+    try_restore_checkpoint_or_disk(engine, &prompt_tokens, cfg, checkpoints);
+    let mut thinking_toks = 0usize;
+    let mut budget_hit = false;
 
     if is_stream {
         if write_sse_headers(stream).is_err() {
@@ -1418,6 +1639,18 @@ fn handle_chat_completions(
                         if !emit_chat_sse_deltas(stream, &req_id, created, &cfg.model_id, &r_delta, &c_delta) {
                             client_disconnected = true;
                             return false;
+                        }
+                    }
+                }
+                if splitter.phase_label() == "thinking" {
+                    thinking_toks += 1;
+                    if let Some(budget) = req_reasoning_budget {
+                        if thinking_toks >= budget && !budget_hit {
+                            budget_hit = true;
+                            if let Some(ref msg) = cfg.reasoning_budget_message {
+                                let _ = emit_chat_sse_deltas(stream, &req_id, created, &cfg.model_id, msg, "");
+                            }
+                            stopped = true;
                         }
                     }
                 }
@@ -1473,6 +1706,7 @@ fn handle_chat_completions(
                         let _ = write_sse_data(stream, &usage_chunk);
                     }
                     let _ = write_sse_data(stream, "[DONE]");
+                    maybe_save_checkpoint_and_disk(engine, &prompt_tokens, &gen_toks, cfg, checkpoints);
                     log_request_stats("POST /v1/chat/completions (SSE)", prompt_tokens.len(), reused, gen_toks.len(), finish_reason, &stats);
                 } else {
                     log_request_stats("POST /v1/chat/completions (SSE)", prompt_tokens.len(), reused, gen_toks.len(), "aborted", &stats);
@@ -1540,7 +1774,18 @@ fn handle_chat_completions(
                 full_reasoning.push_str(&r_fin);
                 full_content.push_str(&c_fin);
 
-                let finish_reason = if hit_eos || stop_filter.hit { "stop" } else { "length" };
+                let (clean_content, tool_calls) = if has_tools || full_content.contains("[TOOL_CALLS]") || full_content.contains("<tool_call>") {
+                    parse_tool_calls(&full_content)
+                } else {
+                    (full_content.clone(), Vec::new())
+                };
+                let finish_reason = if !tool_calls.is_empty() {
+                    "tool_calls"
+                } else if hit_eos || stop_filter.hit {
+                    "stop"
+                } else {
+                    "length"
+                };
                 let prompt_n = prompt_tokens.len();
                 let comp_n = gen_toks.len();
                 let reasoning_field = if !full_reasoning.is_empty() {
@@ -1548,19 +1793,31 @@ fn handle_chat_completions(
                 } else {
                     String::new()
                 };
+                let tool_calls_field = if !tool_calls.is_empty() {
+                    format!(",\"tool_calls\":{}", format_tool_calls_json(&tool_calls))
+                } else {
+                    String::new()
+                };
+                let content_json = if clean_content.is_empty() && !tool_calls.is_empty() {
+                    "null".to_string()
+                } else {
+                    json_quote(&clean_content)
+                };
                 let resp = format!(
-                    "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                    "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                     json_quote(&req_id),
                     created,
                     json_quote(&cfg.model_id),
-                    json_quote(&full_content),
+                    content_json,
                     reasoning_field,
+                    tool_calls_field,
                     json_quote(finish_reason),
                     prompt_n,
                     comp_n,
                     prompt_n + comp_n,
                 );
                 write_json_response(stream, 200, "OK", &resp);
+                maybe_save_checkpoint_and_disk(engine, &prompt_tokens, &gen_toks, cfg, checkpoints);
                 log_request_stats("POST /v1/chat/completions", prompt_n, reused, comp_n, finish_reason, &stats);
             }
             Err(e) => {
@@ -1889,6 +2146,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
     let arch = engine.arch_name().to_string();
     let has_vision = engine.has_vision();
     let created = unix_timestamp();
+    let mut checkpoints = StateCheckpointRing::new(cfg.ctx_checkpoints, cfg.checkpoint_min_step);
 
     eprintln!();
     eprintln!("=========================================================================");
@@ -1974,7 +2232,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
                 write_json_response(&mut stream, 200, "OK", &resp);
             }
             ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
-                handle_chat_completions(&mut stream, &req.body, &mut engine, &cfg);
+                handle_chat_completions(&mut stream, &req.body, &mut engine, &cfg, &mut checkpoints);
             }
             ("POST", "/v1/completions") | ("POST", "/completions") => {
                 handle_completions(&mut stream, &req.body, &mut engine, &cfg);

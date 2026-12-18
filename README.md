@@ -79,7 +79,7 @@ Optional build-time environment variables:
 - `LUMISERVE_USE_NVRTC=1` (Linux): compile CUDA kernels with `libnvrtc.so` instead of `nvcc`.
 - `LUMISERVE_CUDA_HOST_COMPILER` (Linux): override the host C++ compiler passed to `nvcc`.
 
-### Verify Math, Server & GPU Kernels (11 Unit Tests)
+### Verify Math, Server & GPU Kernels (16 Unit Tests)
 
 ```bash
 cargo test --release -- --nocapture
@@ -126,8 +126,10 @@ Start the server and point **Lumiverse**, **SillyTavern**, **OpenWebUI**, or any
 ### Server Capabilities
 - **Incremental Prefix Cache Reuse:** Multi-turn conversations automatically reuse cached KV, DSA, GDP, and GDN states whenever a prompt extends the previous turn, evaluating only the new suffix tokens.
 - **Live Terminal Progress & SSE Keep-Alives:** Logs request arrival, live prefill progress (`%`, `T/s`, `ETA`), and live decode throughput (`T/s`, `phase=thinking|content`). During long prefills, sends `: prefill` SSE comments every 5 seconds to prevent client timeouts and immediately aborts prefill or decode if the client disconnects or clicks Stop.
-- **Reasoning Extraction (`--reasoning-format auto|none`):** Splits `[THINK]...[/THINK]` (NemoChonk / Mistral v15) and `<think>...</think>` (Qwen3/Qwen4) into OpenAI-style `reasoning_content` deltas and re-injects `reasoning_content` across turns. Pass `--reasoning-format none` if your frontend expects raw tags inline in `content`.
-- **Per-Request Sampling Overrides:** Accepts `temperature`, `top_p`, `top_k`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n`, `max_tokens` / `max_completion_tokens` / `n_predict`, `stop` (string or array), `seed`, `stream`, `stream_options.include_usage`, and `reasoning_effort` (`low`/`high`/`max` on NemoChonk; `off`/`low`/`medium`/`high` on Qwen4). Server defaults (`temp=0.7`, `top_p=0.95`, `top_k=40`, `max_tokens=2048`) can also be set via CLI flags.
+- **Reasoning Controls:** Splits `[THINK]...[/THINK]` (NemoChonk / Mistral v15) and `<think>...</think>` (Qwen3/Qwen4) into OpenAI-style `reasoning_content` deltas and re-injects `reasoning_content` across turns (`--reasoning-format none` keeps raw tags inline). Pass `--no-reasoning-preserve` to strip prior assistant reasoning blocks from multi-turn prompts, and `--reasoning-budget <N>` (plus optional `--reasoning-budget-message <TEXT>`) to cap thinking tokens in SSE chat streaming.
+- **Disk Prompt Cache & State Checkpoints:** `--cache-disk <DIR>` (with `--cache-disk-max-size` and `--cache-disk-min-tokens`) persists NemoChonk KV, indexer, GDP recurrent, and MTP `pending_h` state snapshots to SSD across chat switches and restarts. `--ctx-checkpoints <N>` (spaced by `--checkpoint-min-step <N>`) keeps periodic in-RAM snapshots for fast rewind on hybrid recurrent models.
+- **Tool Calling & Schema Validation:** Parses Mistral `[TOOL_CALLS]name[ARGS]{...}` and `<tool_call>{...}</tool_call>` outputs into OpenAI `tool_calls` (with `finish_reason: "tool_calls"`) on non-streaming chat responses. Includes a zero-dependency JSON prefix/schema validator (`src/grammar.rs`, `Sampler::sample_constrained`) and parses `response_format` (`json_object` / `json_schema`).
+- **Per-Request Sampling Overrides:** Accepts `temperature`, `top_p`, `top_k` (`0` = disabled), `min_p`, `repeat_penalty` / `repetition_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `xtc_probability`, `xtc_threshold`, `max_tokens` / `max_completion_tokens` / `n_predict`, `stop` (string or array), `seed`, `stream`, `stream_options.include_usage`, `reasoning_budget`, and `reasoning_effort` (`low`/`high`/`max` on NemoChonk; `off`/`low`/`medium`/`high` on Qwen4). Server defaults (`temp=0.7`, `top_p=0.95`, `top_k=40`, `max_tokens=2048`) can also be set via CLI flags.
 
 ---
 
@@ -169,13 +171,25 @@ In interactive `chat` mode, type `/think` to toggle reasoning, `/stats` for cach
 | `--reasoning-format <M>` | `auto` | Reasoning split in `serve`: `auto` (`reasoning_content`) or `none` (inline) |
 | `--max-tokens`, `-n <N>` | `128` (`512` chat, `2048` serve) | Max generated tokens |
 | `--temp <F>` | `0.0` (`0.7` chat/serve) | Sampling temperature (`0.0` uses GPU argmax fast path) |
-| `--top-k <N>` / `--top-p <F>` | `40` / `0.9` (`0.95` serve) | Top-K and nucleus sampling |
+| `--top-k <N>` / `--top-p <F>` | `40` / `0.9` (`0.95` serve) | Top-K (`0` = disabled) and nucleus sampling |
+| `--min-p <F>` | `0.0` | Min-P probability truncation relative to top token (`0.0` = disabled) |
 | `--repeat-penalty <F>` | `1.0` (`1.08` chat) | Repetition penalty |
+| `--presence-penalty <F>` / `--frequency-penalty <F>` | `0.0` / `0.0` | Additive presence and count-scaled frequency penalties |
+| `--dry-multiplier <F>` | `0.0` | DRY suffix-match penalty multiplier (`--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`) |
+| `--xtc-probability <F>` / `--xtc-threshold <F>` | `0.0` / `0.10` | XTC (Exclude Top Choices) probability and threshold |
 | `--vram-mb <N>` / `--ram-mb <N>` | `0` (auto) | Explicit VRAM or RAM expert cache budget in MiB |
 | `--threads`, `-t <N>` | `0` (auto) | CPU worker threads for Tier-1 RAM experts |
-| `--spec <MODE>` | `none` | Speculative decoding: `none`, `ngram`, `draft`, `mtp`, `dflash2` |
+| `--spec <MODE>` | `none` | Speculative decoding: `none`, `ngram`, `ngram-mod`, `ngram+mtp`, `draft`, `mtp`, `dflash2` |
 | `--spec-k <N>` | `4` | Speculative lookahead tokens `K` |
+| `--spec-ngram-match` / `--spec-ngram-min` / `--spec-ngram-max` | `12` / `2` / `16` | Lookup length and draft bounds for `ngram-mod` / `ngram+mtp` |
 | `--draft-model <PATH>` | *(none)* | Draft GGUF for `--spec draft` or `--spec dflash2` |
+| `--mtp-model <PATH>` | *(auto)* | Sidecar MTP GGUF (auto-detected `mtp*.gguf` from model folder when MTP is enabled) |
+| `--no-reasoning-preserve` | *(off)* | Strip prior assistant reasoning blocks from multi-turn prompts |
+| `--reasoning-budget <N>` | *(unlimited)* | Max tokens inside thinking block in SSE chat streaming (`--reasoning-budget-message <TEXT>`) |
+| `--cache-disk`, `-cdisk <DIR>` | *(disabled)* | Persist NemoChonk prompt/KV/GDP state snapshots to SSD |
+| `--cache-disk-max-size <MIB>` / `--cache-disk-min-tokens <N>` | `8192` / `1024` | Max `--cache-disk` directory size and minimum prompt length to persist |
+| `--ctx-checkpoints`, `-ctxcp <N>` | `0` | Max in-RAM periodic hybrid state checkpoints |
+| `--checkpoint-min-step`, `-cms <N>` | `4096` | Minimum token spacing between in-RAM state checkpoints |
 | `--ple <PATH>` | *(auto)* | Split-2 PLE Engram GGUF for Qwen4-35B-A3B |
 | `--mmproj <PATH>` | *(auto)* | Vision projector GGUF (`mmproj*.gguf`, auto-detected from model folder; `--no-mmproj` to disable) |
 | `--image`, `-i <PATH>` | *(none)* | Attach image(s) for `run` / `bench` / `profile` (repeatable); `/image <path>` in `chat` |
@@ -239,7 +253,8 @@ Instead of offloading whole layers and letting OS `mmap` thrash your page cache,
 - **Zero-Trap Windows WDDM Sync & Indirect CUDA Graphs:** Replaces per-layer `cuStreamSynchronize` kernel traps with mapped-pinned host spin-sync (`signal_host_flag`) and collapses multi-expert launches via `MoeIndirectCtrl`.
 - **Laptop GPU P0 Boost Micro-Heartbeat:** Keeps NVIDIA laptop GPUs from downclocking into P8 idle states during CPU/NVMe MoE phases.
 - **Hand-Written CUDA PTX + SIMD Kernels:** Custom quantized GEMV/GEMM kernels in CUDA (`kernels/`) including fused BF16 GEMV and 256-bit AVX2 / AVX-512 VNNI multi-token CPU kernels (`src/quant.rs`).
-- **Native Speculative Decoding:** Built-in `blk.40` MTP (Qwen4 and NemoChonk), `DFlash2` block-diffusion drafting, and lossless multi-order N-Gram lookup.
+- **Prefill-Buffer Borrowing for Decode VRAM Slots:** During decode on NemoChonk, temporarily attaches idle `LongPrefillScratch` VRAM buffers (`latent_in`, `latent_acc`, `moe_mid`) as extra Tier-0 expert cache slots and cleanly detaches them before the next long prefill or cache reset.
+- **Native & Sidecar Speculative Decoding:** Built-in `blk.40` MTP (Qwen4 and NemoChonk), standalone sidecar `mtp*.gguf` loading (header-only `GgufSplitMeta`, zero `mmap` bloat), `DFlash2` block-diffusion drafting, long-range `ngram-mod`, chained `ngram+mtp`, and probabilistic rejection verification (`Sampler::verify_probabilistic`).
 
 ### Further Documentation
 - [DESIGN.md](DESIGN.md): Engine architecture, memory hierarchy, and roofline analysis

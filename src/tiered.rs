@@ -1807,6 +1807,8 @@ pub struct VramExpertCache {
     pub pool_bytes: usize,
     pub slot_bytes: usize,
     pub num_slots: usize,
+    pub perm_slots: usize,
+    borrowed_regions: Vec<(CuDevicePtr, usize, usize)>, // (base_ptr, first_slot, slot_count)
     pub gate_off: usize,
     pub up_off: usize,
     pub down_off: usize,
@@ -1871,6 +1873,8 @@ impl VramExpertCache {
             pool_bytes,
             slot_bytes,
             num_slots,
+            perm_slots: num_slots,
+            borrowed_regions: Vec::new(),
             gate_off: 0,
             up_off: g_aligned,
             down_off: g_aligned + u_aligned,
@@ -1887,6 +1891,74 @@ impl VramExpertCache {
             staging_pinned,
             demote_pinned,
         })
+    }
+
+    #[inline]
+    fn slot_base_ptr(&self, slot: usize) -> CuDevicePtr {
+        if slot < self.perm_slots {
+            return self.pool_base + (slot * self.slot_bytes) as u64;
+        }
+        for &(base, first, count) in &self.borrowed_regions {
+            if slot >= first && slot < first + count {
+                return base + ((slot - first) * self.slot_bytes) as u64;
+            }
+        }
+        self.pool_base
+    }
+
+    /// Borrow an idle GPU buffer (e.g. long-prefill scratch) as temporary extra Tier-0 VRAM
+    /// expert slots during decode. Caller MUST call `detach_borrowed_regions` before reusing
+    /// that buffer for prefill! Returns the number of extra slots attached.
+    pub fn attach_borrowed_region(&mut self, base_ptr: CuDevicePtr, byte_len: usize) -> usize {
+        if base_ptr == 0 || self.slot_bytes == 0 || byte_len < self.slot_bytes {
+            return 0;
+        }
+        // Align start to 256 bytes for coalesced CUDA loads.
+        let aligned_base = (base_ptr + 255) & !255u64;
+        let pad = (aligned_base - base_ptr) as usize;
+        if byte_len <= pad {
+            return 0;
+        }
+        let avail = byte_len - pad;
+        let count = avail / self.slot_bytes;
+        if count == 0 {
+            return 0;
+        }
+        let first = self.num_slots;
+        self.borrowed_regions.push((aligned_base, first, count));
+        for _ in 0..count {
+            self.slots.push(VramSlot { key: None, last_used: 0, last_step_used: 0 });
+        }
+        self.num_slots += count;
+        count
+    }
+
+    #[inline]
+    pub fn borrowed_slot_count(&self) -> usize {
+        self.num_slots.saturating_sub(self.perm_slots)
+    }
+
+    /// Release all borrowed GPU buffers after waiting for any in-flight promotion DMA.
+    /// Drops only the borrowed slots from the index without freeing the caller's buffers.
+    pub fn detach_borrowed_regions(&mut self, ctx: &CudaContext) -> usize {
+        if self.borrowed_regions.is_empty() {
+            return 0;
+        }
+        if self.staging_in_flight[0] || self.staging_in_flight[1] {
+            let _ = ctx.sync_stream(ctx.copy_stream);
+            self.staging_in_flight = [false, false];
+        }
+        let dropped = self.num_slots - self.perm_slots;
+        for i in self.perm_slots..self.slots.len() {
+            if let Some(k) = self.slots[i].key.take() {
+                self.map.remove(&k);
+            }
+        }
+        self.slots.truncate(self.perm_slots);
+        self.borrowed_regions.clear();
+        self.num_slots = self.perm_slots;
+        self.filled_slots = self.slots.iter().filter(|s| s.key.is_some()).count();
+        dropped
     }
 
     /// Call once at start of each forward_tokens step: ensures any async promotion DMA
@@ -1914,7 +1986,7 @@ impl VramExpertCache {
         self.clock += 1;
         self.slots[slot].last_used = self.clock;
         self.slots[slot].last_step_used = self.step_id;
-        let base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let base = self.slot_base_ptr(slot);
         Some(VramExpertPtrs {
             gate: base + self.gate_off as u64,
             up: base + self.up_off as u64,
@@ -1956,7 +2028,7 @@ impl VramExpertCache {
         buf[self.gate_off..self.gate_off + gate.len()].copy_from_slice(gate);
         buf[self.up_off..self.up_off + up.len()].copy_from_slice(up);
         buf[self.down_off..self.down_off + down.len()].copy_from_slice(down);
-        let dst_base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let dst_base = self.slot_base_ptr(slot);
         ctx.h2d_async(dst_base, self.staging_pinned[s_idx].ptr, self.slot_bytes, ctx.copy_stream)?;
         self.staging_in_flight[s_idx] = true;
 
@@ -2043,7 +2115,7 @@ impl VramExpertCache {
             buf[self.down_off..self.down_off + down.len()].copy_from_slice(down);
         }
 
-        let dst_base = self.pool_base + (slot * self.slot_bytes) as u64;
+        let dst_base = self.slot_base_ptr(slot);
         let evicted = self.slots[slot].key.take();
         if let Some(old_k) = evicted {
             self.map.remove(&old_k);

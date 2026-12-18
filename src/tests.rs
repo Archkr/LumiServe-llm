@@ -2791,3 +2791,145 @@ fn test_qwen4_tiled_expert_gemm_all_quants() {
         assert!(rel < 1e-4, "Qwen4 Tiled Expert GEMM {:?}/{:?}/{:?} mismatch: rel={rel}", g_ty, u_ty, d_ty);
     }
 }
+
+#[test]
+fn test_llamacpp_inspired_features() {
+    use crate::disk_cache::{DiskPromptCache, StateCheckpointRing};
+    use crate::grammar::{JsonConstraint, is_valid_json_prefix, parse_tool_calls, validate_schema};
+    use crate::sampler::{Sampler, SamplerConfig};
+    use crate::server::JsonValue;
+    use crate::spec::{propose_ngram_chained, propose_ngram_mod};
+
+    // 1. Sampler: min_p, top_k=0 (disabled), presence/frequency penalty, DRY, XTC
+    let cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.1,
+        repeat_penalty: 1.0,
+        repeat_last_n: 64,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        dry_multiplier: 0.0,
+        dry_base: 1.75,
+        dry_allowed_length: 2,
+        dry_penalty_last_n: 64,
+        xtc_probability: 0.0,
+        xtc_threshold: 0.10,
+        seed: 7,
+    };
+    let mut s = Sampler::new(cfg.clone());
+    let mut logits = vec![-100.0f32; 16];
+    logits[0] = 5.0; // max
+    logits[1] = 4.0; // e^-1 ≈ 0.368 >= 0.1 -> kept
+    logits[2] = 1.0; // e^-4 ≈ 0.018 < 0.1 -> dropped
+    let dist = s.build_distribution(&mut logits, &[]);
+    assert_eq!(dist.len(), 2, "min_p should keep only tokens 0 and 1, got {dist:?}");
+    assert_eq!(dist[0].0, 0);
+    assert_eq!(dist[1].0, 1);
+
+    // Presence + frequency penalty
+    let mut p_cfg = cfg.clone();
+    p_cfg.temperature = 0.0;
+    p_cfg.presence_penalty = 0.5;
+    p_cfg.frequency_penalty = 1.0;
+    let ps = Sampler::new(p_cfg);
+    let mut pl = vec![0.0f32; 8];
+    pl[3] = 5.0;
+    ps.apply_penalties(&mut pl, &[3, 3, 5]);
+    assert!((pl[3] - 2.5).abs() < 1e-5, "got {}", pl[3]); // 5.0 - (2*1.0 + 0.5)
+    assert!((pl[5] - (-1.5)).abs() < 1e-5, "got {}", pl[5]); // 0.0 - (1*1.0 + 0.5)
+
+    // DRY penalty penalizes continuation of repeated suffix
+    let mut d_cfg = cfg.clone();
+    d_cfg.dry_multiplier = 2.0;
+    d_cfg.dry_allowed_length = 2;
+    let ds = Sampler::new(d_cfg);
+    let mut dl = vec![0.0f32; 20];
+    ds.apply_penalties(&mut dl, &[10, 11, 12, 13, 1, 10, 11, 12]);
+    assert!(dl[13] < -3.0, "DRY should penalize token 13 after 3-token match, got {}", dl[13]);
+
+    // XTC removes top token when >= 2 tokens exceed threshold
+    let mut x_cfg = cfg.clone();
+    x_cfg.min_p = 0.0;
+    x_cfg.xtc_probability = 1.0;
+    x_cfg.xtc_threshold = 0.25;
+    let mut xs = Sampler::new(x_cfg);
+    let mut xl = vec![-100.0f32; 8];
+    xl[0] = 2.0;
+    xl[1] = 1.9;
+    xl[2] = 0.0;
+    let xd = xs.build_distribution(&mut xl, &[]);
+    assert!(!xd.iter().any(|&(id, _)| id == 0), "XTC should have excluded top token 0: {xd:?}");
+
+    // Probabilistic speculative verification: identical dist always accepts
+    let identical = vec![(0u32, 0.7f32), (1u32, 0.3f32)];
+    for _ in 0..10 {
+        assert_eq!(s.verify_probabilistic(&identical, 0, &identical), Ok(0));
+    }
+
+    // 2. Speculative ngram-mod & chained lookup
+    let mut hist: Vec<u32> = (1..=30).collect();
+    hist.extend_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12]);
+    let mod_prop = propose_ngram_mod(&hist, 8, 2, 6);
+    assert_eq!(mod_prop, vec![13, 14, 15, 16, 17, 18]);
+    let chain_prop = propose_ngram_chained(&hist, 8, 4);
+    assert_eq!(chain_prop, vec![13, 14, 15, 16]);
+
+    // 3. Grammar JSON prefix & schema validation + tool call parsing
+    assert!(is_valid_json_prefix("{\"name\":\"Ali"));
+    assert!(is_valid_json_prefix("{\"ok\":true,\"n\":42"));
+    assert!(!is_valid_json_prefix("{\"ok\":true,}"));
+    let schema = JsonValue::parse(r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"age":{"type":"integer"}}}"#).unwrap();
+    assert!(validate_schema(&JsonValue::parse(r#"{"name":"Bob","age":30}"#).unwrap(), &schema));
+    assert!(!validate_schema(&JsonValue::parse(r#"{"age":30}"#).unwrap(), &schema));
+    let mut jc = JsonConstraint::from_schema(schema);
+    assert!(jc.allows_piece("{\"name\":"));
+    assert!(!jc.allows_piece("not json"));
+    jc.push_str("{\"name\":\"Bob\"}");
+    assert!(jc.completed);
+    assert!(!jc.allows_piece("extra"));
+
+    let (vis_m, calls_m) = parse_tool_calls("Calling now.[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Austin\"}");
+    assert_eq!(vis_m, "Calling now.");
+    assert_eq!(calls_m.len(), 1);
+    assert_eq!(calls_m[0].name, "get_weather");
+    assert_eq!(calls_m[0].arguments, "{\"city\":\"Austin\"}");
+
+    let (vis_x, calls_x) = parse_tool_calls("<tool_call>{\"name\":\"ping\",\"arguments\":{\"x\":1}}</tool_call>");
+    assert_eq!(vis_x, "");
+    assert_eq!(calls_x.len(), 1);
+    assert_eq!(calls_x[0].name, "ping");
+    assert_eq!(calls_x[0].arguments, "{\"x\":1}");
+
+    // 4. StateCheckpointRing + DiskPromptCache
+    let mut ring = StateCheckpointRing::new(2, 4);
+    assert!(!ring.should_snapshot(3));
+    assert!(ring.should_snapshot(4));
+    ring.push(vec![1, 2, 3, 4], vec![10, 20]);
+    assert!(!ring.should_snapshot(7));
+    assert!(ring.should_snapshot(8));
+    ring.push(vec![1, 2, 3, 4, 5, 6, 7, 8], vec![30, 40]);
+    let best = ring.find_best_prefix(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+    assert_eq!(best.tokens.len(), 8);
+    assert_eq!(best.state_bytes, vec![30, 40]);
+
+    let tmp_dir = std::env::temp_dir().join("lumiserve_cdisk_unit_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dc = DiskPromptCache::open(&tmp_dir, 16, 4).unwrap();
+    assert!(!dc.save("testm", &[1, 2], &[9]).unwrap());
+    assert!(dc.save("testm", &[1, 2, 3, 4, 5], &[1, 2, 3, 4]).unwrap());
+    let loaded = dc.load_best_prefix("testm", &[1, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(loaded.tokens, vec![1, 2, 3, 4, 5]);
+    assert_eq!(loaded.state_bytes, vec![1, 2, 3, 4]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. Verify sidecar MTP GGUF header parsing on real file if present
+    let sidecar = std::path::Path::new(r"C:\Users\steve\Desktop\Models\Mistral 5 Nano Preview\mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf");
+    if sidecar.exists() {
+        let meta = crate::gguf::GgufSplitMeta::open(sidecar).unwrap();
+        assert!(meta.tensors.contains_key("blk.40.nextn.eh_proj.weight"));
+        assert!(meta.tensors.contains_key("blk.40.ffn_up_exps.weight"));
+        assert!(meta.tensors.contains_key("blk.40.ffn_down_exps.weight"));
+    }
+}

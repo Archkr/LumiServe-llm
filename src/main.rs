@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 mod cuda;
 mod dflash2;
+mod disk_cache;
 mod gguf;
 mod gpu_ops;
+mod grammar;
 mod model;
 mod nemochonk;
 mod profiler;
@@ -111,15 +113,28 @@ OPTIONS:
   --cache-type-k <TYPE> Override K cache quant (-ctk): f16 | q8_0 | q5_0 | q4_1 | q4_0
   --cache-type-v <TYPE> Override V cache quant (-ctv): f16 | q8_0 | q5_0 | q4_1 | q4_0
   --temp <F>            Sampling temperature (0.0 = greedy, default: 0.0)
-  --top-k <N>           Top-K sampling (default: 40)
+  --top-k <N>           Top-K sampling (0 = disabled, default: 40)
   --top-p <F>           Top-P nucleus sampling (default: 0.9)
+  --min-p <F>           Min-P sampling (default: 0.0 = disabled)
   --repeat-penalty <F>  Repetition penalty (default: 1.0)
+  --presence-penalty <F> Presence penalty (default: 0.0)
+  --frequency-penalty <F> Frequency penalty (default: 0.0)
+  --dry-multiplier <F>  DRY repetition penalty multiplier (default: 0.0)
+  --dry-base <F>        DRY exponential base (default: 1.75)
+  --dry-allowed-length <N> DRY allowed match length (default: 2)
+  --dry-penalty-last-n <N> DRY lookback window (default: 64)
+  --xtc-probability <F> XTC exclusion probability (default: 0.0)
+  --xtc-threshold <F>   XTC probability threshold (default: 0.10)
   --seed <N>            PRNG seed (default: 42)
   --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto)
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
   --threads <N>         CPU worker threads for RAM experts (0 = auto)
-  --spec <MODE>         Speculative decoding: none | ngram | draft | mtp | dflash2
+  --spec <MODE>         Speculative decoding: none | ngram | ngram-mod | ngram+mtp | draft | mtp | dflash2
   --draft-model <PATH>  Small GGUF draft model for `--spec draft` or `--spec dflash2`
+  --mtp-model <PATH>    Sidecar MTP GGUF (auto-detected `mtp*.gguf` if omitted)
+  --spec-ngram-match <N> Lookup length for ngram-mod / ngram+mtp (default: 12)
+  --spec-ngram-min <N>  Min draft tokens for ngram-mod (default: 2)
+  --spec-ngram-max <N>  Max draft tokens for ngram-mod (default: 16)
   --ple <PATH>          Optional Split-2 PLE Engram GGUF for Qwen4-35B-A3B (auto-detected if omitted)
   --mmproj <PATH>       Optional vision projector GGUF (`mmproj*.gguf`, auto-detected if in model folder)
   --no-mmproj           Disable automatic `mmproj*.gguf` discovery
@@ -128,6 +143,14 @@ OPTIONS:
   --spec-k <N>          Draft lookahead tokens K (default: 4)
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
+  --reasoning-budget <N> Max tokens inside thinking block before closing (unset = unlimited)
+  --reasoning-budget-message <TEXT> Optional message emitted when reasoning budget hits
+  --no-reasoning-preserve Strip prior assistant reasoning blocks from multi-turn prompts
+  --cache-disk <DIR>    Persist prompt/KV/GDP state checkpoints to SSD directory
+  --cache-disk-max-size <MIB> Max --cache-disk directory size in MiB (default: 8192)
+  --cache-disk-min-tokens <N> Min prompt tokens to store in --cache-disk (default: 1024)
+  --ctx-checkpoints <N> Max in-RAM periodic hybrid state checkpoints (default: 0)
+  --checkpoint-min-step <N> Min tokens between state checkpoints (default: 4096)
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
   --cpu-only            Force tiered CPU/NVMe path for dense layers (testing)
 "#
@@ -146,13 +169,26 @@ struct CliArgs {
     temp: f32,
     top_k: usize,
     top_p: f32,
+    min_p: f32,
     repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    dry_multiplier: f32,
+    dry_base: f32,
+    dry_allowed_length: usize,
+    dry_penalty_last_n: usize,
+    xtc_probability: f32,
+    xtc_threshold: f32,
     seed: u64,
     vram_mb: usize,
     ram_mb: usize,
     threads: usize,
     spec: String,
+    spec_ngram_match: usize,
+    spec_ngram_min: usize,
+    spec_ngram_max: usize,
     draft_model: Option<String>,
+    mtp_model: Option<String>,
     ple_path: Option<String>,
     mmproj: Option<String>,
     no_mmproj: bool,
@@ -162,6 +198,14 @@ struct CliArgs {
     runs: usize,
     cpu_only: bool,
     think: Option<bool>,
+    reasoning_preserve: bool,
+    reasoning_budget: Option<usize>,
+    reasoning_budget_message: Option<String>,
+    cache_disk: Option<String>,
+    cache_disk_max_mib: usize,
+    cache_disk_min_tokens: usize,
+    ctx_checkpoints: usize,
+    checkpoint_min_step: usize,
     preload: bool,
     host: String,
     port: u16,
@@ -194,13 +238,26 @@ fn parse_args() -> Result<CliArgs, String> {
         temp: if is_chat_cmd || is_serve_cmd { 0.7 } else { 0.0 },
         top_k: 40,
         top_p: if is_serve_cmd { 0.95 } else { 0.9 },
+        min_p: 0.0,
         repeat_penalty: if is_chat_cmd { 1.08 } else { 1.0 },
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        dry_multiplier: 0.0,
+        dry_base: 1.75,
+        dry_allowed_length: 2,
+        dry_penalty_last_n: 64,
+        xtc_probability: 0.0,
+        xtc_threshold: 0.10,
         seed: 42,
         vram_mb: 0,
         ram_mb: 0,
         threads: 0,
         spec: "none".to_string(),
+        spec_ngram_match: 12,
+        spec_ngram_min: 2,
+        spec_ngram_max: 16,
         draft_model: None,
+        mtp_model: None,
         ple_path: None,
         mmproj: None,
         no_mmproj: false,
@@ -210,6 +267,14 @@ fn parse_args() -> Result<CliArgs, String> {
         runs: 2,
         cpu_only: false,
         think: None,
+        reasoning_preserve: true,
+        reasoning_budget: None,
+        reasoning_budget_message: None,
+        cache_disk: None,
+        cache_disk_max_mib: 8192,
+        cache_disk_min_tokens: 1024,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 4096,
         preload: true,
         host: "127.0.0.1".to_string(),
         port: 8080,
@@ -243,13 +308,26 @@ fn parse_args() -> Result<CliArgs, String> {
             "--temp" => { cli.temp = next(i)?.parse().map_err(|_| "bad --temp")?; temp_explicit = true; i += 2; }
             "--top-k" => { cli.top_k = next(i)?.parse().map_err(|_| "bad --top-k")?; i += 2; }
             "--top-p" => { cli.top_p = next(i)?.parse().map_err(|_| "bad --top-p")?; i += 2; }
+            "--min-p" => { cli.min_p = next(i)?.parse().map_err(|_| "bad --min-p")?; i += 2; }
             "--repeat-penalty" => { cli.repeat_penalty = next(i)?.parse().map_err(|_| "bad --repeat-penalty")?; rep_explicit = true; i += 2; }
+            "--presence-penalty" => { cli.presence_penalty = next(i)?.parse().map_err(|_| "bad --presence-penalty")?; i += 2; }
+            "--frequency-penalty" => { cli.frequency_penalty = next(i)?.parse().map_err(|_| "bad --frequency-penalty")?; i += 2; }
+            "--dry-multiplier" => { cli.dry_multiplier = next(i)?.parse().map_err(|_| "bad --dry-multiplier")?; i += 2; }
+            "--dry-base" => { cli.dry_base = next(i)?.parse().map_err(|_| "bad --dry-base")?; i += 2; }
+            "--dry-allowed-length" => { cli.dry_allowed_length = next(i)?.parse().map_err(|_| "bad --dry-allowed-length")?; i += 2; }
+            "--dry-penalty-last-n" => { cli.dry_penalty_last_n = next(i)?.parse().map_err(|_| "bad --dry-penalty-last-n")?; i += 2; }
+            "--xtc-probability" => { cli.xtc_probability = next(i)?.parse().map_err(|_| "bad --xtc-probability")?; i += 2; }
+            "--xtc-threshold" => { cli.xtc_threshold = next(i)?.parse().map_err(|_| "bad --xtc-threshold")?; i += 2; }
             "--seed" => { cli.seed = next(i)?.parse().map_err(|_| "bad --seed")?; i += 2; }
             "--vram-mb" => { cli.vram_mb = next(i)?.parse().map_err(|_| "bad --vram-mb")?; i += 2; }
             "--ram-mb" => { cli.ram_mb = next(i)?.parse().map_err(|_| "bad --ram-mb")?; i += 2; }
             "--threads" | "-t" => { cli.threads = next(i)?.parse().map_err(|_| "bad --threads")?; i += 2; }
             "--spec" => { cli.spec = next(i)?; i += 2; }
+            "--spec-ngram-match" => { cli.spec_ngram_match = next(i)?.parse().map_err(|_| "bad --spec-ngram-match")?; i += 2; }
+            "--spec-ngram-min" => { cli.spec_ngram_min = next(i)?.parse().map_err(|_| "bad --spec-ngram-min")?; i += 2; }
+            "--spec-ngram-max" => { cli.spec_ngram_max = next(i)?.parse().map_err(|_| "bad --spec-ngram-max")?; i += 2; }
             "--draft-model" | "--draft" => { cli.draft_model = Some(next(i)?); i += 2; }
+            "--mtp-model" => { cli.mtp_model = Some(next(i)?); i += 2; }
             "--ple" => { cli.ple_path = Some(next(i)?); i += 2; }
             "--mmproj" => { cli.mmproj = Some(next(i)?); i += 2; }
             "--no-mmproj" => { cli.no_mmproj = true; i += 1; }
@@ -260,6 +338,19 @@ fn parse_args() -> Result<CliArgs, String> {
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
+            "--no-reasoning-preserve" => { cli.reasoning_preserve = false; i += 1; }
+            "--reasoning-preserve" => { cli.reasoning_preserve = true; i += 1; }
+            "--reasoning-budget" => {
+                let v: i64 = next(i)?.parse().map_err(|_| "bad --reasoning-budget")?;
+                cli.reasoning_budget = if v >= 0 { Some(v as usize) } else { None };
+                i += 2;
+            }
+            "--reasoning-budget-message" => { cli.reasoning_budget_message = Some(next(i)?); i += 2; }
+            "--cache-disk" | "-cdisk" => { cli.cache_disk = Some(next(i)?); i += 2; }
+            "--cache-disk-max-size" => { cli.cache_disk_max_mib = next(i)?.parse().map_err(|_| "bad --cache-disk-max-size")?; i += 2; }
+            "--cache-disk-min-tokens" => { cli.cache_disk_min_tokens = next(i)?.parse().map_err(|_| "bad --cache-disk-min-tokens")?; i += 2; }
+            "--ctx-checkpoints" | "-ctxcp" => { cli.ctx_checkpoints = next(i)?.parse().map_err(|_| "bad --ctx-checkpoints")?; i += 2; }
+            "--checkpoint-min-step" | "-cms" => { cli.checkpoint_min_step = next(i)?.parse().map_err(|_| "bad --checkpoint-min-step")?; i += 2; }
             "--no-preload" => { cli.preload = false; i += 1; }
             "--host" => { cli.host = next(i)?; i += 2; }
             "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
@@ -309,8 +400,51 @@ fn derive_model_id(model_path: &str) -> String {
     stem.to_string()
 }
 
-fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: SpecMode) -> server::ServerConfig {
-    server::ServerConfig {
+fn auto_find_mtp(model_path: &std::path::Path, explicit: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let dir = model_path.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            if low.starts_with("mtp") && low.ends_with(".gguf") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn build_sampler_cfg(cli: &CliArgs) -> SamplerConfig {
+    SamplerConfig {
+        temperature: cli.temp,
+        top_k: cli.top_k,
+        top_p: cli.top_p,
+        min_p: cli.min_p,
+        repeat_penalty: cli.repeat_penalty,
+        repeat_last_n: 64,
+        presence_penalty: cli.presence_penalty,
+        frequency_penalty: cli.frequency_penalty,
+        dry_multiplier: cli.dry_multiplier,
+        dry_base: cli.dry_base,
+        dry_allowed_length: cli.dry_allowed_length,
+        dry_penalty_last_n: cli.dry_penalty_last_n,
+        xtc_probability: cli.xtc_probability,
+        xtc_threshold: cli.xtc_threshold,
+        seed: cli.seed,
+    }
+}
+
+fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: SpecMode) -> Result<server::ServerConfig, String> {
+    let cache_disk = if let Some(ref dir) = cli.cache_disk {
+        Some(disk_cache::DiskPromptCache::open(dir, cli.cache_disk_max_mib, cli.cache_disk_min_tokens)?)
+    } else {
+        None
+    };
+    Ok(server::ServerConfig {
         host: cli.host.clone(),
         port: cli.port,
         model_id: derive_model_id(&cli.model),
@@ -320,7 +454,13 @@ fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: Spe
         default_think: cli.think,
         spec_mode,
         reasoning_format: cli.reasoning_format,
-    }
+        reasoning_preserve: cli.reasoning_preserve,
+        reasoning_budget: cli.reasoning_budget,
+        reasoning_budget_message: cli.reasoning_budget_message.clone(),
+        cache_disk,
+        ctx_checkpoints: cli.ctx_checkpoints,
+        checkpoint_min_step: cli.checkpoint_min_step,
+    })
 }
 
 fn cmd_info(model_path: &str) -> Result<(), String> {
@@ -356,6 +496,16 @@ fn run_main() -> Result<(), String> {
     let spec_mode = match cli.spec.as_str() {
         "none" => SpecMode::None,
         "ngram" => SpecMode::Ngram { n: 3, k: cli.spec_k },
+        "ngram-mod" => SpecMode::NgramMod {
+            n_match: cli.spec_ngram_match,
+            n_min: cli.spec_ngram_min,
+            n_max: cli.spec_ngram_max,
+        },
+        "ngram+mtp" | "ngram-mtp" => SpecMode::NgramThenMtp {
+            n_match: cli.spec_ngram_match,
+            k_ngram: cli.spec_ngram_max,
+            k_mtp: cli.spec_k,
+        },
         "mtp" => SpecMode::Mtp { k: cli.spec_k },
         "dflash2" => {
             if cli.draft_model.is_none() {
@@ -369,8 +519,14 @@ fn run_main() -> Result<(), String> {
             }
             SpecMode::Draft { k: cli.spec_k }
         }
-        other => return Err(format!("Unknown --spec mode: {other} (expected none|ngram|draft|mtp|dflash2)")),
+        other => return Err(format!("Unknown --spec mode: {other} (expected none|ngram|ngram-mod|ngram+mtp|draft|mtp|dflash2)")),
     };
+    let mtp_path = auto_find_mtp(std::path::Path::new(&cli.model), cli.mtp_model.as_deref());
+    if let Some(ref mp) = cli.mtp_model {
+        if !std::path::Path::new(mp).exists() {
+            return Err(format!("--mtp-model file not found: {mp}"));
+        }
+    }
 
     // Resolve optional vision projector (`--mmproj` explicit or auto-discovered `mmproj*.gguf` in model dir)
     if let Some(ref mp) = cli.mmproj {
@@ -437,17 +593,10 @@ fn run_main() -> Result<(), String> {
         } else {
             vision::MultimodalPrompt::text_only(q4.tokenizer.encode(&formatted, None))
         };
-        let sampler_cfg = SamplerConfig {
-            temperature: cli.temp,
-            top_k: cli.top_k,
-            top_p: cli.top_p,
-            repeat_penalty: cli.repeat_penalty,
-            repeat_last_n: 64,
-            seed: cli.seed,
-        };
+        let sampler_cfg = build_sampler_cfg(&cli);
         match cli.cmd.as_str() {
             "serve" => {
-                let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+                let scfg = build_server_config(&cli, sampler_cfg, spec_mode)?;
                 return server::run_server(server::ServeEngine::Qwen4(Box::new(q4)), scfg);
             }
             "run" => {
@@ -608,8 +757,9 @@ fn run_main() -> Result<(), String> {
         let mut nc = nemochonk::NemoChonkModel::load(
             &cli.model,
             mmproj_path.as_deref(),
+            if matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::NgramThenMtp { .. }) { mtp_path.as_deref() } else { None },
             cli.image_max_tokens,
-            matches!(spec_mode, SpecMode::Mtp { .. }),
+            matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::NgramThenMtp { .. }),
             Arc::clone(&cuda),
             Arc::clone(&kernels),
             &t_opts,
@@ -639,17 +789,10 @@ fn run_main() -> Result<(), String> {
         } else {
             vision::MultimodalPrompt::text_only(nc.tokenizer.encode(&formatted, None))
         };
-        let sampler_cfg = SamplerConfig {
-            temperature: cli.temp,
-            top_k: cli.top_k,
-            top_p: cli.top_p,
-            repeat_penalty: cli.repeat_penalty,
-            repeat_last_n: 64,
-            seed: cli.seed,
-        };
+        let sampler_cfg = build_sampler_cfg(&cli);
         match cli.cmd.as_str() {
             "serve" => {
-                let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+                let scfg = build_server_config(&cli, sampler_cfg, spec_mode)?;
                 return server::run_server(server::ServeEngine::NemoChonk(Box::new(nc)), scfg);
             }
             "run" => {
@@ -834,18 +977,11 @@ fn run_main() -> Result<(), String> {
     };
     let prompt_tokens = model.tokenizer.encode(&formatted, None);
 
-    let sampler_cfg = SamplerConfig {
-        temperature: cli.temp,
-        top_k: cli.top_k,
-        top_p: cli.top_p,
-        repeat_penalty: cli.repeat_penalty,
-        repeat_last_n: 64,
-        seed: cli.seed,
-    };
+    let sampler_cfg = build_sampler_cfg(&cli);
 
     match cli.cmd.as_str() {
         "serve" => {
-            let scfg = build_server_config(&cli, sampler_cfg, spec_mode);
+            let scfg = build_server_config(&cli, sampler_cfg, spec_mode)?;
             server::run_server(
                 server::ServeEngine::Generic {
                     model: Box::new(model),
