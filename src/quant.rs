@@ -5,6 +5,329 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum KvQuant {
+    F16 = 0,
+    Q8_0 = 1,
+    Q5_0 = 2,
+    Q4_0 = 3,
+    Q4_1 = 4,
+}
+
+impl Default for KvQuant {
+    fn default() -> Self {
+        Self::F16
+    }
+}
+
+impl KvQuant {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "half" => Ok(Self::F16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            "q5_0" | "q5" => Ok(Self::Q5_0),
+            "q4_0" | "q4" => Ok(Self::Q4_0),
+            "q4_1" => Ok(Self::Q4_1),
+            other => Err(format!(
+                "Unsupported KV cache quant '{other}' (expected: f16, q8_0, q5_0, q4_0, q4_1)"
+            )),
+        }
+    }
+
+    #[inline]
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q5_0 => "q5_0",
+            Self::Q4_0 => "q4_0",
+            Self::Q4_1 => "q4_1",
+        }
+    }
+
+    /// Bytes per 32-element block (exact match with CUDA `kernels/common.cuh`).
+    #[inline]
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::F16 => 64,
+            Self::Q8_0 => 34,
+            Self::Q5_0 => 22,
+            Self::Q4_0 => 18,
+            Self::Q4_1 => 20,
+        }
+    }
+
+    /// Bytes for one token position across `n_kv_heads` heads of dimension `head_dim`.
+    #[inline]
+    pub const fn head_bytes(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim * 2,
+            _ => (head_dim / 32) * self.block_bytes(),
+        }
+    }
+
+    #[inline]
+    pub const fn row_bytes(self, n_kv_heads: usize, head_dim: usize) -> usize {
+        n_kv_heads * self.head_bytes(head_dim)
+    }
+
+    #[inline]
+    pub const fn cache_bytes(self, max_seq: usize, n_kv_heads: usize, head_dim: usize) -> usize {
+        max_seq * self.row_bytes(n_kv_heads, head_dim)
+    }
+}
+
+/// CPU helper: quantize one F32 KV vector (len = multiple of 32 for non-F16) into `dst` bytes.
+pub fn kv_quantize_cpu(ty: KvQuant, src: &[f32], dst: &mut [u8]) {
+    match ty {
+        KvQuant::F16 => {
+            for (i, &v) in src.iter().enumerate() {
+                let h = f32_to_f16(v).to_le_bytes();
+                dst[i * 2] = h[0];
+                dst[i * 2 + 1] = h[1];
+            }
+        }
+        KvQuant::Q8_0 => {
+            let nb = src.len() / 32;
+            for b in 0..nb {
+                let x = &src[b * 32..(b + 1) * 32];
+                let mut amax = 0.0f32;
+                for &v in x { amax = amax.max(v.abs()); }
+                let d = amax / 127.0;
+                let id = if d > 0.0 { 127.0 / amax } else { 0.0 };
+                let out = &mut dst[b * 34..(b + 1) * 34];
+                out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for i in 0..32 {
+                    let q = (x[i] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    out[2 + i] = q as u8;
+                }
+            }
+        }
+        KvQuant::Q5_0 => {
+            let nb = src.len() / 32;
+            for b in 0..nb {
+                let x = &src[b * 32..(b + 1) * 32];
+                let mut amax = 0.0f32;
+                for &v in x { amax = amax.max(v.abs()); }
+                let d = amax / 15.0;
+                let id = if d > 0.0 { 15.0 / amax } else { 0.0 };
+                let out = &mut dst[b * 22..(b + 1) * 22];
+                out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                let mut qh = 0u32;
+                for j in 0..16 {
+                    let q0 = ((x[j] * id).round_ties_even().clamp(-15.0, 15.0) as i32 + 16) as u32;
+                    let q1 = ((x[j + 16] * id).round_ties_even().clamp(-15.0, 15.0) as i32 + 16) as u32;
+                    out[6 + j] = ((q0 & 0x0F) | ((q1 & 0x0F) << 4)) as u8;
+                    if (q0 & 0x10) != 0 { qh |= 1u32 << j; }
+                    if (q1 & 0x10) != 0 { qh |= 1u32 << (j + 16); }
+                }
+                out[2..6].copy_from_slice(&qh.to_le_bytes());
+            }
+        }
+        KvQuant::Q4_0 => {
+            let nb = src.len() / 32;
+            for b in 0..nb {
+                let x = &src[b * 32..(b + 1) * 32];
+                let mut amax = 0.0f32;
+                for &v in x { amax = amax.max(v.abs()); }
+                let d = amax / 7.0;
+                let id = if d > 0.0 { 7.0 / amax } else { 0.0 };
+                let out = &mut dst[b * 18..(b + 1) * 18];
+                out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for j in 0..16 {
+                    let q0 = ((x[j] * id).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                    let q1 = ((x[j + 16] * id).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                    out[2 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+        }
+        KvQuant::Q4_1 => {
+            let nb = src.len() / 32;
+            for b in 0..nb {
+                let x = &src[b * 32..(b + 1) * 32];
+                let mut vmin = f32::INFINITY;
+                let mut vmax = f32::NEG_INFINITY;
+                for &v in x {
+                    if v < vmin { vmin = v; }
+                    if v > vmax { vmax = v; }
+                }
+                let span = vmax - vmin;
+                let d = span / 15.0;
+                let id = if d > 0.0 { 15.0 / span } else { 0.0 };
+                let out = &mut dst[b * 20..(b + 1) * 20];
+                out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                out[2..4].copy_from_slice(&f32_to_f16(vmin).to_le_bytes());
+                for j in 0..16 {
+                    let q0 = ((x[j] - vmin) * id).round_ties_even().clamp(0.0, 15.0) as u8;
+                    let q1 = ((x[j + 16] - vmin) * id).round_ties_even().clamp(0.0, 15.0) as u8;
+                    out[4 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                }
+            }
+        }
+    }
+}
+
+/// CPU helper: dot product between `q` (F32, len=head_dim) and quantized KV head bytes.
+#[inline]
+pub fn kv_dot_f32_cpu(ty: KvQuant, q: &[f32], kv_bytes: &[u8]) -> f32 {
+    match ty {
+        KvQuant::F16 => {
+            let u16_slice = unsafe {
+                std::slice::from_raw_parts(kv_bytes.as_ptr() as *const u16, q.len())
+            };
+            dot_f32_f16_fast(q, u16_slice)
+        }
+        KvQuant::Q8_0 => {
+            let nb = q.len() / 32;
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..34];
+                let qb = &q[b * 32..(b + 1) * 32];
+                let mut acc = 0.0f32;
+                for i in 0..32 { acc += qb[i] * (qs[i] as i8 as f32); }
+                sum += d * acc;
+            }
+            sum
+        }
+        KvQuant::Q5_0 => {
+            let nb = q.len() / 32;
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 22..(b + 1) * 22];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let qb = &q[b * 32..(b + 1) * 32];
+                let mut acc = 0.0f32;
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let v0 = (((byte & 0x0F) as i32) | ((((qh >> j) & 1) as i32) << 4)) - 16;
+                    let v1 = (((byte >> 4) as i32) | ((((qh >> (j + 16)) & 1) as i32) << 4)) - 16;
+                    acc += qb[j] * (v0 as f32) + qb[j + 16] * (v1 as f32);
+                }
+                sum += d * acc;
+            }
+            sum
+        }
+        KvQuant::Q4_0 => {
+            let nb = q.len() / 32;
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let qb = &q[b * 32..(b + 1) * 32];
+                let mut acc = 0.0f32;
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let v0 = (byte & 0x0F) as i32 - 8;
+                    let v1 = (byte >> 4) as i32 - 8;
+                    acc += qb[j] * (v0 as f32) + qb[j + 16] * (v1 as f32);
+                }
+                sum += d * acc;
+            }
+            sum
+        }
+        KvQuant::Q4_1 => {
+            let nb = q.len() / 32;
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 20..(b + 1) * 20];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qs = &blk[4..20];
+                let qb = &q[b * 32..(b + 1) * 32];
+                let mut acc = 0.0f32;
+                let mut qsum = 0.0f32;
+                for j in 0..16 {
+                    let byte = qs[j];
+                    acc += qb[j] * ((byte & 0x0F) as f32) + qb[j + 16] * ((byte >> 4) as f32);
+                    qsum += qb[j] + qb[j + 16];
+                }
+                sum += d * acc + m * qsum;
+            }
+            sum
+        }
+    }
+}
+
+/// CPU helper: `out[i] += w * dequant(v_bytes)[i]`.
+#[inline]
+pub fn kv_axpy_cpu(ty: KvQuant, out: &mut [f32], kv_bytes: &[u8], w: f32) {
+    match ty {
+        KvQuant::F16 => {
+            let u16_slice = unsafe {
+                std::slice::from_raw_parts(kv_bytes.as_ptr() as *const u16, out.len())
+            };
+            axpy_f16_fast(out, u16_slice, w);
+        }
+        KvQuant::Q8_0 => {
+            let nb = out.len() / 32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 34..(b + 1) * 34];
+                let wd = w * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..34];
+                let ob = &mut out[b * 32..(b + 1) * 32];
+                for i in 0..32 { ob[i] += wd * (qs[i] as i8 as f32); }
+            }
+        }
+        KvQuant::Q5_0 => {
+            let nb = out.len() / 32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 22..(b + 1) * 22];
+                let wd = w * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let ob = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let v0 = (((byte & 0x0F) as i32) | ((((qh >> j) & 1) as i32) << 4)) - 16;
+                    let v1 = (((byte >> 4) as i32) | ((((qh >> (j + 16)) & 1) as i32) << 4)) - 16;
+                    ob[j] += wd * (v0 as f32);
+                    ob[j + 16] += wd * (v1 as f32);
+                }
+            }
+        }
+        KvQuant::Q4_0 => {
+            let nb = out.len() / 32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 18..(b + 1) * 18];
+                let wd = w * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let ob = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    ob[j] += wd * (((byte & 0x0F) as i32 - 8) as f32);
+                    ob[j + 16] += wd * (((byte >> 4) as i32 - 8) as f32);
+                }
+            }
+        }
+        KvQuant::Q4_1 => {
+            let nb = out.len() / 32;
+            for b in 0..nb {
+                let blk = &kv_bytes[b * 20..(b + 1) * 20];
+                let wd = w * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let wm = w * f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qs = &blk[4..20];
+                let ob = &mut out[b * 32..(b + 1) * 32];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    ob[j] += wd * ((byte & 0x0F) as f32) + wm;
+                    ob[j + 16] += wd * ((byte >> 4) as f32) + wm;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum GgmlType {
     F32 = 0,
@@ -145,10 +468,30 @@ pub fn f32_to_f16(v: f32) -> u16 {
         if new_exp < -10 {
             return sign;
         }
-        let m = (mant | 0x80_0000) >> (14 - new_exp);
+        let shift = 14 - new_exp;
+        let sig = mant | 0x80_0000;
+        let round_bit = 1u32 << (shift - 1);
+        let sticky = sig & ((1u32 << shift) - 1);
+        let mut m = sig >> shift;
+        if sticky > round_bit || (sticky == round_bit && (m & 1) != 0) {
+            m += 1;
+        }
         return sign | (m as u16);
     }
-    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+    let round_bit = 1u32 << 12;
+    let sticky = mant & 0x1FFF;
+    let mut m = mant >> 13;
+    if sticky > round_bit || (sticky == round_bit && (m & 1) != 0) {
+        m += 1;
+        if m == 0x400 {
+            let e = new_exp + 1;
+            if e >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | ((e as u16) << 10);
+        }
+    }
+    sign | ((new_exp as u16) << 10) | (m as u16)
 }
 
 #[inline(always)]

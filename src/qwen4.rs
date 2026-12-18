@@ -10,7 +10,7 @@ use crate::gpu_ops::{GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl
 use crate::model::{GpuWeight, LoadOptions};
 use crate::profiler::{RunStats, dur_s, get_process_ram_bytes, get_system_ram_bytes};
 use crate::quant::{
-    CpuPool, CpuQ8Block, GgmlType, dequantize_row, quantize_f32_to_cpu_q8,
+    CpuPool, CpuQ8Block, GgmlType, KvQuant, dequantize_row, quantize_f32_to_cpu_q8,
     vec_dot_quant_2row_b1_dispatched, vec_dot_quant_multi_dispatched,
 };
 use crate::sampler::Sampler;
@@ -619,6 +619,8 @@ pub struct Qwen4Model {
     gdn_states: Vec<GdnStateSlot>,
     attn_k_caches: Vec<GpuBuf>,
     attn_v_caches: Vec<GpuBuf>,
+    kv_type_k: KvQuant,
+    kv_type_v: KvQuant,
     pub kv_pos: usize,
     pub max_seq: usize,
     tok_history: Vec<u32>,
@@ -793,11 +795,19 @@ impl Qwen4Model {
             (logical / 2).clamp(2, 16)
         };
         let cpu_pool = Arc::new(CpuPool::new(cpu_threads));
-        let max_seq = opts.max_ctx.min(2048); // <=2048 keeps QSA exact full-attention without indexer overhead!
+        let kv_type_k = opts.kv_type_k;
+        let kv_type_v = opts.kv_type_v;
+        if (kv_type_k != KvQuant::F16 || kv_type_v != KvQuant::F16) && (cfg.head_dim & 31) != 0 {
+            return Err(format!(
+                "Quantized KV cache ({}/{}) requires head_dim % 32 == 0, got {}",
+                kv_type_k.name(), kv_type_v.name(), cfg.head_dim
+            ));
+        }
+        let max_seq = opts.max_ctx.max(64);
         let max_batch = opts.max_batch.clamp(8, 16);
 
         eprintln!(
-            "[load] {} | arch=Qwen4Moe (qwen4exp) | L={} (+{} MTP) D={} HC={} H={}/{} HD={} RoPE={} V={} | MoE={}x{} effn={} | ctx={}",
+            "[load] {} | arch=Qwen4Moe (qwen4exp) | L={} (+{} MTP) D={} HC={} H={}/{} HD={} RoPE={} V={} | MoE={}x{} effn={} | ctx={} KV={}/{}",
             path.as_ref().file_name().unwrap_or_default().to_string_lossy(),
             cfg.n_layers,
             if cfg.has_mtp { 1 } else { 0 },
@@ -812,6 +822,8 @@ impl Qwen4Model {
             cfg.n_experts_used,
             cfg.expert_ffn_dim,
             max_seq,
+            kv_type_k.name(),
+            kv_type_v.name(),
         );
         eprintln!(
             "[mem]  GPU {} ({}/{} MiB free, budget {} MiB) | RAM ({:.1}/{:.1} GiB avail, cache {} MiB) | CPU {}T",
@@ -922,9 +934,10 @@ impl Qwen4Model {
                 let k_norm = load_f32_direct(&cuda, &mut load_reader, &mut stage, &gguf, &format!("blk.{il}.attn_k_norm.weight"))?;
                 trunk_vram_bytes += (wq.buf.bytes + wk.buf.bytes + wv.buf.bytes + wo.buf.bytes) as u64;
 
-                let kv_bytes = max_seq * cfg.n_kv_heads * cfg.head_dim * 2;
-                let kc = GpuBuf::alloc(&cuda, kv_bytes)?;
-                let vc = GpuBuf::alloc(&cuda, kv_bytes)?;
+                let kv_k_bytes = kv_type_k.cache_bytes(max_seq, cfg.n_kv_heads, cfg.head_dim);
+                let kv_v_bytes = kv_type_v.cache_bytes(max_seq, cfg.n_kv_heads, cfg.head_dim);
+                let kc = GpuBuf::alloc(&cuda, kv_k_bytes)?;
+                let vc = GpuBuf::alloc(&cuda, kv_v_bytes)?;
                 cuda.memset_zero(kc.ptr, kc.bytes)?;
                 cuda.memset_zero(vc.ptr, vc.bytes)?;
                 attn_k_caches.push(kc);
@@ -981,7 +994,9 @@ impl Qwen4Model {
         // Load built-in MTP block (blk.40, only ~54 MiB VRAM + dedicated ~256 MiB RAM cache for Q8_0 experts!)
         // ONLY loaded when `--spec mtp` is active so `--spec none` / `--spec dflash2` reclaim +54 MiB VRAM & +243 MiB RAM!
         let mut mtp_ram_reserved = 0usize;
-        let mtp = if load_mtp && dflash.is_none() && cfg.has_mtp && cuda.allocated_bytes() + 80 * 1024 * 1024 < vram_budget {
+        let mtp_kv_k_bytes = kv_type_k.cache_bytes(max_seq, cfg.n_kv_heads, cfg.head_dim);
+        let mtp_kv_v_bytes = kv_type_v.cache_bytes(max_seq, cfg.n_kv_heads, cfg.head_dim);
+        let mtp = if load_mtp && dflash.is_none() && cfg.has_mtp && cuda.allocated_bytes() + 80 * 1024 * 1024 + mtp_kv_k_bytes + mtp_kv_v_bytes < vram_budget {
             let il = cfg.n_layers;
             let eh_proj = load_weight_direct(&cuda, &mut load_reader, &mut stage, &gguf, &format!("blk.{il}.nextn.eh_proj.weight"))?;
             let enorm = load_f32_direct(&cuda, &mut load_reader, &mut stage, &gguf, &format!("blk.{il}.nextn.enorm.weight"))?;
@@ -1017,9 +1032,8 @@ impl Qwen4Model {
             let shexp_down = load_weight_direct(&cuda, &mut load_reader, &mut stage, &gguf, &format!("blk.{il}.ffn_down_shexp.weight"))?;
             let (g_ty, u_ty, d_ty, locs) = build_expert_locs(&gguf, il, cfg.n_experts)?;
 
-            let kv_bytes = max_seq * cfg.n_kv_heads * cfg.head_dim * 2;
-            let k_cache = GpuBuf::alloc(&cuda, kv_bytes)?;
-            let v_cache = GpuBuf::alloc(&cuda, kv_bytes)?;
+            let k_cache = GpuBuf::alloc(&cuda, mtp_kv_k_bytes)?;
+            let v_cache = GpuBuf::alloc(&cuda, mtp_kv_v_bytes)?;
             cuda.memset_zero(k_cache.ptr, k_cache.bytes)?;
             cuda.memset_zero(v_cache.ptr, v_cache.bytes)?;
 
@@ -1107,10 +1121,16 @@ impl Qwen4Model {
             100.0 * ram_exp_cache.capacity_slots() as f64 / total_exps as f64,
             shadow_prefetch_en,
         );
+        let kv_total_bytes: usize = attn_k_caches.iter().map(|b| b.bytes).sum::<usize>()
+            + attn_v_caches.iter().map(|b| b.bytes).sum::<usize>()
+            + mtp.as_ref().map_or(0, |m| m.k_cache.bytes + m.v_cache.bytes);
         eprintln!(
-            "[load] Ready in {:.2}s | VRAM allocated: {:.1} MiB | Trunk: {:.1} MB/tok",
+            "[load] Ready in {:.2}s | VRAM allocated: {:.1} MiB (KV {}/{}: {:.1} MiB) | Trunk: {:.1} MB/tok",
             dur_s(t0.elapsed()),
             cuda.allocated_bytes() as f64 / 1048576.0,
+            kv_type_k.name(),
+            kv_type_v.name(),
+            kv_total_bytes as f64 / 1048576.0,
             trunk_vram_bytes as f64 / 1e6,
         );
 
@@ -1148,6 +1168,8 @@ impl Qwen4Model {
             gdn_states,
             attn_k_caches,
             attn_v_caches,
+            kv_type_k,
+            kv_type_v,
             kv_pos: 0,
             max_seq,
             tok_history: Vec::with_capacity(max_seq),
@@ -2209,13 +2231,15 @@ impl Qwen4Model {
                     q_norm.ptr, k_norm.ptr, self.attn_k_caches[*attn_idx].ptr, self.attn_v_caches[*attn_idx].ptr,
                     h, hkv, hd, self.cfg.rope_dim as i32, self.cfg.rms_eps,
                     start_pos as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-                    self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+                    self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0,
+                    self.kv_type_k.code(), self.kv_type_v.code(), stream,
                 )?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 self.kernels.gqa_attention_f16(
                     &self.cuda, q_ptr, self.attn_k_caches[*attn_idx].ptr, self.attn_v_caches[*attn_idx].ptr,
                     0, gate_ptr, 0, self.scratch.gdn_q8.ptr,
-                    h, hkv, hd, start_pos as i32, d_pos_ptr, 0, scale, b_i32, stream,
+                    h, hkv, hd, start_pos as i32, d_pos_ptr, 0, scale, b_i32,
+                    self.kv_type_k.code(), self.kv_type_v.code(), stream,
                 )?;
                 self.kernels.gemv(&self.cuda, wo.ty, wo.buf.ptr, 0, self.scratch.gdn_q8.ptr, self.scratch.blk_out.ptr, 0, dim as i32, h * hd, b_i32, false, stream)?;
             }
@@ -2397,7 +2421,9 @@ impl Qwen4Model {
         }
         if is_decode {
             stats.vram_bytes_read += self.trunk_vram_bytes_per_tok;
-            let kv_read = ((start_pos + b_cnt) * self.cfg.n_kv_heads * self.cfg.head_dim * 4 * self.attn_k_caches.len()) as u64;
+            let kv_row_b = self.kv_type_k.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim)
+                + self.kv_type_v.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim);
+            let kv_read = ((start_pos + b_cnt) * kv_row_b * self.attn_k_caches.len()) as u64;
             stats.vram_bytes_read += kv_read + (self.gdn_states.len() * 2 * 1024 * 1024 * 2) as u64;
         }
 
@@ -2569,7 +2595,8 @@ impl Qwen4Model {
             0, k_norm.ptr, m.k_cache.ptr, m.v_cache.ptr,
             0, hkv, hd, self.cfg.rope_dim as i32, self.cfg.rms_eps,
             mtp_start_pos as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-            self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+            self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0,
+            self.kv_type_k.code(), self.kv_type_v.code(), stream,
         )?;
         Ok(())
     }
@@ -2620,12 +2647,14 @@ impl Qwen4Model {
             q_norm.ptr, k_norm.ptr, m.k_cache.ptr, m.v_cache.ptr,
             h, hkv, hd, self.cfg.rope_dim as i32, self.cfg.rms_eps,
             mtp_start_pos as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-            self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+            self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0,
+            self.kv_type_k.code(), self.kv_type_v.code(), stream,
         )?;
         let scale = 1.0f32 / (hd as f32).sqrt();
         self.kernels.gqa_attention_f16(
             &self.cuda, q_ptr, m.k_cache.ptr, m.v_cache.ptr, 0, gate_ptr, 0, self.scratch.gdn_q8.ptr,
-            h, hkv, hd, mtp_start_pos as i32, d_pos_ptr, 0, scale, b_i32, stream,
+            h, hkv, hd, mtp_start_pos as i32, d_pos_ptr, 0, scale, b_i32,
+            self.kv_type_k.code(), self.kv_type_v.code(), stream,
         )?;
         self.kernels.gemv(&self.cuda, wo.ty, wo.buf.ptr, 0, self.scratch.gdn_q8.ptr, self.scratch.blk_out.ptr, 0, dim as i32, h * hd, b_i32, false, stream)?;
         self.kernels.q4_hc_post_combine(&self.cuda, self.scratch.mtp_res_hc.ptr, self.scratch.blk_out.ptr, self.scratch.hc_inject.ptr, dim as i32, hc as i32, b_i32, stream)?;

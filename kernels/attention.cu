@@ -1,20 +1,21 @@
 #include "common.cuh"
 
 // ============================================================================
-// 1. Append K and V (FP32) into FP16 KV Cache
-// K_cache / V_cache layout: [max_seq, n_kv_heads, head_dim] (half)
+// 1. Append K and V (FP32) into KV Cache (FP16 / Q8_0 / Q5_0 / Q4_0 / Q4_1)
 // Grid: (n_kv_heads, B, 1), Block: (head_dim, 1, 1)
 // ============================================================================
 extern "C" __global__ void kv_cache_update_f16(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
-    __half* __restrict__ k_cache,
-    __half* __restrict__ v_cache,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
     int n_kv_heads,
     int head_dim,
     int start_pos,
     const int* __restrict__ d_pos_ptr,
-    int max_seq
+    int max_seq,
+    int k_type,
+    int v_type
 ) {
     int kh = blockIdx.x;
     int b = blockIdx.y;
@@ -25,9 +26,87 @@ extern "C" __global__ void kv_cache_update_f16(
     if (pos >= max_seq) return;
 
     size_t src_idx = ((size_t)b * n_kv_heads + kh) * head_dim + d;
-    size_t dst_idx = ((size_t)pos * n_kv_heads + kh) * head_dim + d;
-    k_cache[dst_idx] = __float2half(k_in[src_idx]);
-    v_cache[dst_idx] = __float2half(v_in[src_idx]);
+    size_t head_row_idx = (size_t)pos * n_kv_heads + kh;
+    kv_warp_store(k_cache, k_type, head_row_idx, head_dim, d, k_in[src_idx]);
+    kv_warp_store(v_cache, v_type, head_row_idx, head_dim, d, v_in[src_idx]);
+}
+
+template <int FixedK, int FixedV, int REPS>
+__device__ __forceinline__ void gqa_online_softmax_loop(
+    const float* __restrict__ s_q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    int k_type,
+    int v_type,
+    int n_kv_heads,
+    int kh,
+    int head_dim,
+    int t_start,
+    int cur_pos,
+    int warp_id,
+    int lane,
+    float scale,
+    float& m_w,
+    float& l_w,
+    float (&o_reg)[8]
+) {
+    for (int t = t_start + warp_id; t <= cur_pos; t += 4) {
+        size_t head_row = (size_t)t * n_kv_heads + kh;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < REPS; ++r) {
+            int d = lane + (r << 5);
+            if (d < head_dim) {
+                float kv = kv_warp_load<FixedK>(K_cache, k_type, head_row, head_dim, r, lane);
+                dot = fmaf(s_q[d], kv, dot);
+            }
+        }
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        float m_new = fmaxf(m_w, score);
+        float alpha = expf(m_w - m_new);
+        float p = expf(score - m_new);
+        l_w = l_w * alpha + p;
+        #pragma unroll
+        for (int r = 0; r < REPS; ++r) {
+            int d = lane + (r << 5);
+            if (d < head_dim) {
+                float vv = kv_warp_load<FixedV>(V_cache, v_type, head_row, head_dim, r, lane);
+                o_reg[r] = fmaf(p, vv, o_reg[r] * alpha);
+            }
+        }
+        m_w = m_new;
+    }
+}
+
+template <int FixedK, int FixedV>
+__device__ __forceinline__ void gqa_online_softmax_dispatch_reps(
+    const float* __restrict__ s_q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    int k_type,
+    int v_type,
+    int n_kv_heads,
+    int kh,
+    int head_dim,
+    int reps,
+    int t_start,
+    int cur_pos,
+    int warp_id,
+    int lane,
+    float scale,
+    float& m_w,
+    float& l_w,
+    float (&o_reg)[8]
+) {
+    if (reps == 8) {
+        gqa_online_softmax_loop<FixedK, FixedV, 8>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (reps == 4) {
+        gqa_online_softmax_loop<FixedK, FixedV, 4>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else {
+        gqa_online_softmax_loop<FixedK, FixedV, 2>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    }
 }
 
 // ============================================================================
@@ -35,6 +114,7 @@ extern "C" __global__ void kv_cache_update_f16(
 // Supports:
 //   - Arbitrary GQA ratio (n_q_heads / n_kv_heads)
 //   - head_dim = 64, 128, or 256 (Qwen4!)
+//   - Independent K/V quantization (F16, Q8_0, Q5_0, Q4_0, Q4_1)
 //   - Optional sliding window & attention sinks
 //   - Optional FUSED Q8_1 direct output quantization (`out_q8 != nullptr`, eliminates quantize_q8_1 launch!)
 //   - Optional output gate (`out_gate != nullptr`, Qwen4 gated attention: out *= sigmoid(out_gate)!)
@@ -42,8 +122,8 @@ extern "C" __global__ void kv_cache_update_f16(
 // ============================================================================
 extern "C" __global__ void gqa_attention_f16(
     const float* __restrict__ Q,         // [B, n_q_heads, head_dim]
-    const __half* __restrict__ K_cache,  // [max_seq, n_kv_heads, head_dim]
-    const __half* __restrict__ V_cache,  // [max_seq, n_kv_heads, head_dim]
+    const void* __restrict__ K_cache,    // [max_seq, n_kv_heads, head_dim] (k_type)
+    const void* __restrict__ V_cache,    // [max_seq, n_kv_heads, head_dim] (v_type)
     const float* __restrict__ sinks,     // optional [n_q_heads] or nullptr
     const float* __restrict__ out_gate,  // optional [B, n_q_heads, head_dim] (Qwen4 sigmoid gate!)
     float* __restrict__ out,             // [B, n_q_heads, head_dim] (optional if out_q8 != nullptr)
@@ -54,7 +134,9 @@ extern "C" __global__ void gqa_attention_f16(
     int start_pos,
     const int* __restrict__ d_pos_ptr,
     int window_size,
-    float scale
+    float scale,
+    int k_type,
+    int v_type
 ) {
     int qh = blockIdx.x;
     int b = blockIdx.y;
@@ -85,34 +167,16 @@ extern "C" __global__ void gqa_attention_f16(
     float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     int reps = (head_dim + 31) >> 5; // 2 for 64, 4 for 128, 8 for 256
 
-    size_t kv_stride = (size_t)n_kv_heads * head_dim;
-    size_t kh_off = (size_t)kh * head_dim;
-
-    for (int t = t_start + warp_id; t <= cur_pos; t += 4) {
-        const __half* k_ptr = K_cache + (size_t)t * kv_stride + kh_off;
-        const __half* v_ptr = V_cache + (size_t)t * kv_stride + kh_off;
-
-        float dot = 0.0f;
-        for (int r = 0; r < reps; ++r) {
-            int d = lane + (r << 5);
-            if (d < head_dim) {
-                dot = fmaf(s_q[d], __half2float(k_ptr[d]), dot);
-            }
-        }
-        dot = warp_reduce_sum(dot);
-        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
-
-        float m_new = fmaxf(m_w, score);
-        float alpha = expf(m_w - m_new);
-        float p = expf(score - m_new);
-        l_w = l_w * alpha + p;
-        for (int r = 0; r < reps; ++r) {
-            int d = lane + (r << 5);
-            if (d < head_dim) {
-                o_reg[r] = fmaf(p, __half2float(v_ptr[d]), o_reg[r] * alpha);
-            }
-        }
-        m_w = m_new;
+    if (k_type == KV_F16 && v_type == KV_F16) {
+        gqa_online_softmax_dispatch_reps<KV_F16, KV_F16>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, reps, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q8_0 && v_type == KV_Q8_0) {
+        gqa_online_softmax_dispatch_reps<KV_Q8_0, KV_Q8_0>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, reps, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q4_1 && v_type == KV_Q4_1) {
+        gqa_online_softmax_dispatch_reps<KV_Q4_1, KV_Q4_1>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, reps, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q8_0 && v_type == KV_Q4_1) {
+        gqa_online_softmax_dispatch_reps<KV_Q8_0, KV_Q4_1>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, reps, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else {
+        gqa_online_softmax_dispatch_reps<-1, -1>(s_q, K_cache, V_cache, k_type, v_type, n_kv_heads, kh, head_dim, reps, t_start, cur_pos, warp_id, lane, scale, m_w, l_w, o_reg);
     }
 
     __shared__ float s_m[4];
@@ -123,7 +187,8 @@ extern "C" __global__ void gqa_attention_f16(
         s_m[warp_id] = m_w;
         s_l[warp_id] = l_w;
     }
-    for (int r = 0; r < reps; ++r) {
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
         int d = lane + (r << 5);
         if (d < head_dim) {
             s_o[warp_id * 256 + d] = o_reg[r];

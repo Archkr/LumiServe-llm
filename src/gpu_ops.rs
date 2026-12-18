@@ -1250,6 +1250,8 @@ impl GpuKernels {
         d_pos_ptr: CuDevicePtr,
         max_seq: i32,
         batch: i32,
+        k_type: i32,
+        v_type: i32,
         stream: CuStream,
     ) -> Result<(), String> {
         let mut p_ki = k_in;
@@ -1261,7 +1263,9 @@ impl GpuKernels {
         let mut p_sp = start_pos;
         let mut p_dp = d_pos_ptr;
         let mut p_ms = max_seq;
-        let mut args: [*mut c_void; 9] = [
+        let mut p_kt = k_type;
+        let mut p_vt = v_type;
+        let mut args: [*mut c_void; 11] = [
             &mut p_ki as *mut _ as *mut c_void,
             &mut p_vi as *mut _ as *mut c_void,
             &mut p_kc as *mut _ as *mut c_void,
@@ -1271,6 +1275,8 @@ impl GpuKernels {
             &mut p_sp as *mut _ as *mut c_void,
             &mut p_dp as *mut _ as *mut c_void,
             &mut p_ms as *mut _ as *mut c_void,
+            &mut p_kt as *mut _ as *mut c_void,
+            &mut p_vt as *mut _ as *mut c_void,
         ];
         ctx.launch(
             self.fn_kv_update_f16,
@@ -1301,6 +1307,8 @@ impl GpuKernels {
         window_size: i32,
         scale: f32,
         batch: i32,
+        k_type: i32,
+        v_type: i32,
         stream: CuStream,
     ) -> Result<(), String> {
         let mut p_q = q;
@@ -1317,7 +1325,9 @@ impl GpuKernels {
         let mut p_dp = d_pos_ptr;
         let mut p_ws = window_size;
         let mut p_sc = scale;
-        let mut args: [*mut c_void; 14] = [
+        let mut p_kt = k_type;
+        let mut p_vt = v_type;
+        let mut args: [*mut c_void; 16] = [
             &mut p_q as *mut _ as *mut c_void,
             &mut p_kc as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -1332,6 +1342,8 @@ impl GpuKernels {
             &mut p_dp as *mut _ as *mut c_void,
             &mut p_ws as *mut _ as *mut c_void,
             &mut p_sc as *mut _ as *mut c_void,
+            &mut p_kt as *mut _ as *mut c_void,
+            &mut p_vt as *mut _ as *mut c_void,
         ];
         ctx.launch(
             self.fn_gqa_attn_f16,
@@ -1371,6 +1383,8 @@ impl GpuKernels {
         yarn_beta_slow: f32,
         orig_ctx: i32,
         mode: i32,
+        k_type: i32,
+        v_type: i32,
         stream: CuStream,
     ) -> Result<(), String> {
         let mut p_q = q;
@@ -1396,7 +1410,9 @@ impl GpuKernels {
         let mut p_bs = yarn_beta_slow;
         let mut p_oc = orig_ctx;
         let mut p_m = mode;
-        let mut args: [*mut c_void; 23] = [
+        let mut p_kt = k_type;
+        let mut p_vt = v_type;
+        let mut args: [*mut c_void; 25] = [
             &mut p_q as *mut _ as *mut c_void,
             &mut p_k as *mut _ as *mut c_void,
             &mut p_v as *mut _ as *mut c_void,
@@ -1420,6 +1436,8 @@ impl GpuKernels {
             &mut p_bs as *mut _ as *mut c_void,
             &mut p_oc as *mut _ as *mut c_void,
             &mut p_m as *mut _ as *mut c_void,
+            &mut p_kt as *mut _ as *mut c_void,
+            &mut p_vt as *mut _ as *mut c_void,
         ];
         ctx.launch(
             self.fn_qk_norm_rope_kv_update_f16,
@@ -2042,18 +2060,20 @@ impl GpuKernels {
         &self, ctx: &CudaContext, q: CuDevicePtr, k_cache: CuDevicePtr, v_cache: CuDevicePtr,
         topk_idx: CuDevicePtr, out_f32: CuDevicePtr, out_q8: CuDevicePtr,
         n_q_heads: i32, n_kv_heads: i32, head_dim: i32, n_sel: i32, topk_stride: i32,
-        scale: f32, batch: i32, stream: CuStream,
+        scale: f32, batch: i32, k_type: i32, v_type: i32, stream: CuStream,
     ) -> Result<(), String> {
         let mut a0 = q; let mut a1 = k_cache; let mut a2 = v_cache; let mut a3 = topk_idx;
         let mut a4 = out_f32; let mut a5 = out_q8; let mut a6 = n_q_heads; let mut a7 = n_kv_heads;
         let mut a8 = head_dim; let mut a9 = n_sel; let mut a10 = topk_stride; let mut a11 = scale;
-        let mut args: [*mut c_void; 12] = [
+        let mut a12 = k_type; let mut a13 = v_type;
+        let mut args: [*mut c_void; 14] = [
             &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
             &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
             &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
             &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
             &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
             &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_nc_dsa_mqa, (n_q_heads as u32, batch as u32, 1), (128, 1, 1), 0, stream, &mut args)
     }

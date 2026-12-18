@@ -386,8 +386,8 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
     const float* __restrict__ v,
     const float* __restrict__ q_norm_w,  // optional
     const float* __restrict__ k_norm_w,  // optional
-    __half* __restrict__ k_cache,
-    __half* __restrict__ v_cache,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
     int n_q_heads,
     int n_kv_heads,
     int head_dim,
@@ -403,7 +403,9 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
     float yarn_beta_fast,
     float yarn_beta_slow,
     int orig_ctx,
-    int mode
+    int mode,
+    int k_type,
+    int v_type
 ) {
     int h_idx = blockIdx.x;
     int b = blockIdx.y;
@@ -486,13 +488,13 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
         }
     }
 
-    // 3. Store Q back in place; write K & V directly into FP16 KV Cache (0 extra K round-trip!)
+    // 3. Store Q back in place; write K & V directly into KV Cache (FP16 / Q8_0 / Q5_0 / Q4_0 / Q4_1)
     if (is_q) {
         vec[d] = out_val;
     } else if (pos_i < max_seq) {
         size_t v_src = ((size_t)b * n_kv_heads + kh) * head_dim + d;
-        size_t dst_idx = ((size_t)pos_i * n_kv_heads + kh) * head_dim + d;
-        k_cache[dst_idx] = __float2half(out_val);
-        v_cache[dst_idx] = __float2half(v[v_src]);
+        size_t head_row_idx = (size_t)pos_i * n_kv_heads + kh;
+        kv_warp_store(k_cache, k_type, head_row_idx, head_dim, d, out_val);
+        kv_warp_store(v_cache, v_type, head_row_idx, head_dim, d, v[v_src]);
     }
 }

@@ -106,6 +106,9 @@ OPTIONS:
   --reasoning-format <M> Reasoning extraction for `serve`: auto | none (default: auto)
   --max-tokens <N>      Tokens to generate (default: 128, chat: 512, serve: 2048)
   --ctx <N>             Max context / KV cache length (default: 2048)
+  --kv-quant <TYPE>     KV cache quantization for both K and V: f16 | q8_0 | q5_0 | q4_1 | q4_0 (default: f16)
+  --cache-type-k <TYPE> Override K cache quant (-ctk): f16 | q8_0 | q5_0 | q4_1 | q4_0
+  --cache-type-v <TYPE> Override V cache quant (-ctv): f16 | q8_0 | q5_0 | q4_1 | q4_0
   --temp <F>            Sampling temperature (0.0 = greedy, default: 0.0)
   --top-k <N>           Top-K sampling (default: 40)
   --top-p <F>           Top-P nucleus sampling (default: 0.9)
@@ -133,6 +136,8 @@ struct CliArgs {
     chat: bool,
     max_tokens: usize,
     ctx: usize,
+    kv_type_k: quant::KvQuant,
+    kv_type_v: quant::KvQuant,
     temp: f32,
     top_k: usize,
     top_p: f32,
@@ -175,6 +180,8 @@ fn parse_args() -> Result<CliArgs, String> {
         chat: is_chat_cmd,
         max_tokens: if is_serve_cmd { 2048 } else if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
+        kv_type_k: quant::KvQuant::F16,
+        kv_type_v: quant::KvQuant::F16,
         temp: if is_chat_cmd || is_serve_cmd { 0.7 } else { 0.0 },
         top_k: 40,
         top_p: if is_serve_cmd { 0.95 } else { 0.9 },
@@ -212,6 +219,14 @@ fn parse_args() -> Result<CliArgs, String> {
             "--chat" => { cli.chat = true; i += 1; }
             "--max-tokens" | "-n" => { cli.max_tokens = next(i)?.parse().map_err(|_| "bad --max-tokens")?; i += 2; }
             "--ctx" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; i += 2; }
+            "--kv-quant" => {
+                let q = quant::KvQuant::from_str(&next(i)?)?;
+                cli.kv_type_k = q;
+                cli.kv_type_v = q;
+                i += 2;
+            }
+            "--cache-type-k" | "-ctk" => { cli.kv_type_k = quant::KvQuant::from_str(&next(i)?)?; i += 2; }
+            "--cache-type-v" | "-ctv" => { cli.kv_type_v = quant::KvQuant::from_str(&next(i)?)?; i += 2; }
             "--temp" => { cli.temp = next(i)?.parse().map_err(|_| "bad --temp")?; temp_explicit = true; i += 2; }
             "--top-k" => { cli.top_k = next(i)?.parse().map_err(|_| "bad --top-k")?; i += 2; }
             "--top-p" => { cli.top_p = next(i)?.parse().map_err(|_| "bad --top-p")?; i += 2; }
@@ -354,6 +369,8 @@ fn run_main() -> Result<(), String> {
             max_batch: (cli.spec_k + 2).max(8),
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
         };
         let mut q4 = qwen4::Qwen4Model::load(
             &cli.model,
@@ -504,6 +521,8 @@ fn run_main() -> Result<(), String> {
             max_batch: (cli.spec_k + 2).max(if cli.cmd == "serve" { 512 } else { 256 }),
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
         };
         let mut nc = nemochonk::NemoChonkModel::load(
             &cli.model,
@@ -653,6 +672,8 @@ fn run_main() -> Result<(), String> {
             max_batch: 16,
             force_cpu_only: false,
             preload: false,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
         };
         eprintln!("[spec] Loading draft model: {dp}");
         Some(LlmModel::load(dp, Arc::clone(&cuda), Arc::clone(&kernels), &d_opts)?)
@@ -668,6 +689,8 @@ fn run_main() -> Result<(), String> {
         max_batch: (cli.spec_k + 2).max(16),
         force_cpu_only: cli.cpu_only,
         preload: cli.preload,
+        kv_type_k: cli.kv_type_k,
+        kv_type_v: cli.kv_type_v,
     };
     let mut model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
 

@@ -161,6 +161,9 @@ In interactive `chat` mode, type `/think` to toggle reasoning, `/stats` for cach
 | :--- | :--- | :--- |
 | `--model`, `-m <PATH>` | *(required)* | Path to GGUF v2/v3 file (first shard for split models) |
 | `--ctx`, `-c <N>` | `2048` | Max context / KV cache length (enables DSA on NemoChonk above `2048`) |
+| `--kv-quant <TYPE>` | `f16` | Quantize both K and V caches (`f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`) to cut long-context VRAM by up to 72% |
+| `--cache-type-k`, `-ctk <TYPE>` | `f16` | Override K cache quant independently (e.g. `-ctk q8_0 -ctv q4_1`) |
+| `--cache-type-v`, `-ctv <TYPE>` | `f16` | Override V cache quant independently |
 | `--host <ADDR>` | `127.0.0.1` | Bind address for `serve` |
 | `--port <N>` | `8080` | TCP port for `serve` |
 | `--reasoning-format <M>` | `auto` | Reasoning split in `serve`: `auto` (`reasoning_content`) or `none` (inline) |

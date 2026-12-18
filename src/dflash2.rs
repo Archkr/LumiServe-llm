@@ -459,7 +459,7 @@ impl DFlash2Drafter {
                 0, layer.k_norm.ptr, self.k_caches[il].ptr, self.v_caches[il].ptr,
                 0, self.cfg.n_kv_heads as i32, self.cfg.head_dim as i32, self.cfg.rope_dim as i32,
                 self.cfg.rms_eps, start_pos as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-                self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+                self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, 0, 0, stream,
             )?;
         }
         Ok(())
@@ -534,12 +534,13 @@ impl DFlash2Drafter {
                 layer.q_norm.ptr, layer.k_norm.ptr, self.k_caches[il].ptr, self.v_caches[il].ptr,
                 h, hkv, hd, self.cfg.rope_dim as i32, self.cfg.rms_eps,
                 pos0 as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-                self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+                self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, 0, 0, stream,
             )?;
             self.kernels.gqa_attention_f16(
                 &self.cuda, self.scratch.q.ptr, self.k_caches[il].ptr, self.v_caches[il].ptr,
                 0, 0, 0, self.scratch.x_q8.ptr,
-                h, hkv, hd, pos0 as i32, d_pos_ptr, self.cfg.sliding_window as i32, scale, b_i32, stream,
+                h, hkv, hd, pos0 as i32, d_pos_ptr, self.cfg.sliding_window as i32, scale, b_i32,
+                0, 0, stream,
             )?;
             self.kernels.gemv(&self.cuda, layer.wo.ty, layer.wo.buf.ptr, 0, self.scratch.x_q8.ptr, self.scratch.attn_out.ptr, 0, dim, q_dim, b_i32, false, stream)?;
             // Post-Attn Dynamic Conv Out + Residual Add

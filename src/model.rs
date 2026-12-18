@@ -8,9 +8,9 @@ use crate::gguf::{GgufFile, GgufValue, TensorInfo};
 use crate::gpu_ops::{GpuKernels, MoeDownArgs16, MoeGateUpArgs16, MoeIndirectCtrl};
 use crate::profiler::{RunStats, dur_s, get_process_ram_bytes, get_system_ram_bytes};
 use crate::quant::{
-    CpuPool, CpuQ8Block, GgmlType, axpy_f16_fast, dequantize_row, dot_f32_f16_fast,
-    f32_slice_to_f16_fast, quantize_f32_to_cpu_q8, vec_dot_quant_2row_b1_dispatched,
-    vec_dot_quant_multi_dispatched,
+    CpuPool, CpuQ8Block, GgmlType, KvQuant, axpy_f16_fast, dequantize_row, dot_f32_f16_fast,
+    f32_slice_to_f16_fast, kv_axpy_cpu, kv_dot_f32_cpu, kv_quantize_cpu, quantize_f32_to_cpu_q8,
+    vec_dot_quant_2row_b1_dispatched, vec_dot_quant_multi_dispatched,
 };
 use crate::tiered::{
     AlignedLoadBuf, DenseNvmeArena, DirectNvmeReader, DirectReadRaw, DirectReadReq, ExpertDiskLoc,
@@ -67,6 +67,8 @@ pub struct LoadOptions {
     pub max_batch: usize,      // max batch size for prefill / speculative verification (default 16)
     pub force_cpu_only: bool,
     pub preload: bool,         // pre-warm Tier 0/1 MoE caches sequentially at load (eliminates cold-start ramp!)
+    pub kv_type_k: KvQuant,    // KV cache K quantization (default: F16)
+    pub kv_type_v: KvQuant,    // KV cache V quantization (default: F16)
 }
 
 impl Default for LoadOptions {
@@ -79,6 +81,8 @@ impl Default for LoadOptions {
             max_batch: 16,
             force_cpu_only: false,
             preload: true,
+            kv_type_k: KvQuant::F16,
+            kv_type_v: KvQuant::F16,
         }
     }
 }
@@ -224,13 +228,15 @@ pub struct ScratchBuffers {
 }
 
 pub struct KvCache {
-    pub k_layers: Vec<Option<GpuBuf>>, // GPU layers only: [max_seq, n_kv_heads, head_dim] fp16
-    pub v_layers: Vec<Option<GpuBuf>>,
-    pub k_cpu_layers: Vec<Option<Vec<u16>>>, // CPU/NVMe dense layers: [max_seq, n_kv_heads, head_dim] fp16
+    pub k_layers: Vec<Option<GpuBuf>>,      // GPU layers: [max_seq, n_kv_heads, head_dim] (k_type)
+    pub v_layers: Vec<Option<GpuBuf>>,      // GPU layers: [max_seq, n_kv_heads, head_dim] (v_type)
+    pub k_cpu_layers: Vec<Option<Vec<u16>>>, // CPU/NVMe dense layers (2-byte aligned backing for F16 / Q8_0 / Q5_0 / Q4_0 / Q4_1)
     pub v_cpu_layers: Vec<Option<Vec<u16>>>,
-    pub conv_states: Vec<Option<GpuBuf>>, // [l_cache - 1, dim] f32 for LFM2 shortconv
+    pub conv_states: Vec<Option<GpuBuf>>,   // [l_cache - 1, dim] f32 for LFM2 shortconv
     pub pos: usize,
     pub max_seq: usize,
+    pub k_type: KvQuant,
+    pub v_type: KvQuant,
 }
 
 pub struct LlmModel {
@@ -457,6 +463,58 @@ pub(crate) fn cpu_gqa_attention_head(
         scores_buf.resize(n_ctx, 0.0);
     }
     cpu_gqa_attention_head_slice(q_vec, k_cache, v_cache, kv_heads, kh, hd, t_start, cur_pos, scale, out, &mut scores_buf[..n_ctx]);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cpu_gqa_attention_head_kvq_slice(
+    q_vec: &[f32],
+    k_cache: &[u8],
+    v_cache: &[u8],
+    k_type: KvQuant,
+    v_type: KvQuant,
+    kv_heads: usize,
+    kh: usize,
+    hd: usize,
+    t_start: usize,
+    cur_pos: usize,
+    scale: f32,
+    out: &mut [f32],
+    scores_buf: &mut [f32],
+) {
+    let n_ctx = cur_pos + 1 - t_start;
+    let k_hb = k_type.head_bytes(hd);
+    let v_hb = v_type.head_bytes(hd);
+    let k_stride = kv_heads * k_hb;
+    let v_stride = kv_heads * v_hb;
+    let kh_k_off = kh * k_hb;
+    let kh_v_off = kh * v_hb;
+    let mut max_s = f32::NEG_INFINITY;
+    for (idx, t) in (t_start..=cur_pos).enumerate() {
+        let base = t * k_stride + kh_k_off;
+        let sc = kv_dot_f32_cpu(k_type, q_vec, &k_cache[base..base + k_hb]) * scale;
+        scores_buf[idx] = sc;
+        if sc > max_s {
+            max_s = sc;
+        }
+    }
+    let mut sum_p = 0.0f32;
+    for idx in 0..n_ctx {
+        let p = (scores_buf[idx] - max_s).exp();
+        scores_buf[idx] = p;
+        sum_p += p;
+    }
+    let inv_sum = if sum_p > 0.0 { 1.0 / sum_p } else { 0.0 };
+    for v in out.iter_mut() {
+        *v = 0.0;
+    }
+    for (idx, t) in (t_start..=cur_pos).enumerate() {
+        let w = scores_buf[idx] * inv_sum;
+        if w > 0.0 {
+            let base = t * v_stride + kh_v_off;
+            kv_axpy_cpu(v_type, out, &v_cache[base..base + v_hb], w);
+        }
+    }
 }
 
 impl LlmModel {
@@ -726,7 +784,8 @@ impl LlmModel {
             }
             if has_attn {
                 let kh = cfg.kv_heads_per_layer[l].max(1);
-                need += 2 * cfg.max_seq_len * kh * cfg.head_dim * 2;
+                need += opts.kv_type_k.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim)
+                    + opts.kv_type_v.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim);
             }
             if is_shortconv {
                 need += cfg.shortconv_l_cache.saturating_sub(1).max(1) * cfg.dim * 4;
@@ -783,7 +842,9 @@ impl LlmModel {
             if let Some(bl) = first_cpu_layer {
                 if gguf.has_tensor(&format!("blk.{bl}.attn_q.weight")) {
                     let kh = cfg.kv_heads_per_layer[bl].max(1);
-                    let mut attn_need = 64 * 1024 + 2 * cfg.max_seq_len * kh * cfg.head_dim * 2;
+                    let mut attn_need = 64 * 1024
+                        + opts.kv_type_k.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim)
+                        + opts.kv_type_v.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim);
                     for suffix in &[
                         "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
                         "attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
@@ -815,36 +876,45 @@ impl LlmModel {
             None
         };
 
-        // Allocate Hybrid FP16 KV Cache (GPU + boundary-attn layers in VRAM, CPU/NVMe layers in RAM)
+        if (opts.kv_type_k != KvQuant::F16 || opts.kv_type_v != KvQuant::F16) && (cfg.head_dim & 31) != 0 {
+            return Err(format!(
+                "Quantized KV cache ({}/{}) requires head_dim % 32 == 0, got {}",
+                opts.kv_type_k.name(), opts.kv_type_v.name(), cfg.head_dim
+            ));
+        }
+
+        // Allocate Hybrid KV Cache (GPU + boundary-attn layers in VRAM, CPU/NVMe layers in RAM)
         let mut k_layers = Vec::with_capacity(cfg.n_layers);
         let mut v_layers = Vec::with_capacity(cfg.n_layers);
         let mut k_cpu_layers = Vec::with_capacity(cfg.n_layers);
         let mut v_cpu_layers = Vec::with_capacity(cfg.n_layers);
         let mut conv_states = Vec::with_capacity(cfg.n_layers);
         let mut cpu_kv_bytes = 0usize;
+        let mut gpu_kv_bytes = 0usize;
         for l in 0..cfg.n_layers {
             let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
             let has_sc = gguf.has_tensor(&format!("blk.{l}.shortconv.in_proj.weight"));
             let kv_on_gpu = plan_gpu[l] || boundary_split_layer == Some(l);
             if has_attn {
                 let kh = cfg.kv_heads_per_layer[l].max(1);
-                let kv_elems = cfg.max_seq_len * kh * cfg.head_dim;
-                let kv_bytes = kv_elems * 2; // FP16
+                let k_bytes = opts.kv_type_k.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim);
+                let v_bytes = opts.kv_type_v.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim);
                 if kv_on_gpu {
-                    let kb = GpuBuf::alloc(&cuda, kv_bytes)?;
-                    let vb = GpuBuf::alloc(&cuda, kv_bytes)?;
-                    cuda.memset_zero_async(kb.ptr, kv_bytes, cuda.compute_stream)?;
-                    cuda.memset_zero_async(vb.ptr, kv_bytes, cuda.compute_stream)?;
+                    let kb = GpuBuf::alloc(&cuda, k_bytes)?;
+                    let vb = GpuBuf::alloc(&cuda, v_bytes)?;
+                    cuda.memset_zero_async(kb.ptr, k_bytes, cuda.compute_stream)?;
+                    cuda.memset_zero_async(vb.ptr, v_bytes, cuda.compute_stream)?;
                     k_layers.push(Some(kb));
                     v_layers.push(Some(vb));
                     k_cpu_layers.push(None);
                     v_cpu_layers.push(None);
+                    gpu_kv_bytes += k_bytes + v_bytes;
                 } else {
                     k_layers.push(None);
                     v_layers.push(None);
-                    k_cpu_layers.push(Some(vec![0u16; kv_elems]));
-                    v_cpu_layers.push(Some(vec![0u16; kv_elems]));
-                    cpu_kv_bytes += kv_bytes * 2;
+                    k_cpu_layers.push(Some(vec![0u16; (k_bytes + 1) / 2]));
+                    v_cpu_layers.push(Some(vec![0u16; (v_bytes + 1) / 2]));
+                    cpu_kv_bytes += k_bytes + v_bytes;
                 }
             } else {
                 k_layers.push(None);
@@ -871,6 +941,8 @@ impl LlmModel {
             conv_states,
             pos: 0,
             max_seq: cfg.max_seq_len,
+            k_type: opts.kv_type_k,
+            v_type: opts.kv_type_v,
         };
 
         // Pre-plan Tier 1 RAM vs Tier 2 Ping-Pong NVMe arenas for any dense CpuTiered layers!
@@ -1290,16 +1362,19 @@ impl LlmModel {
             _ => String::new(),
         };
         eprintln!(
-            "[load] Ready in {:.2}s | Layers: {} GPU{}, {} RAM, {} NVMe | VRAM allocated: {:.1} MiB | RAM weights: {:.0} MiB + arenas {:.0} MiB + CPU KV {:.0} MiB | Trunk: {:.1} MB/tok",
+            "[load] Ready in {:.2}s | Layers: {} GPU{}, {} RAM, {} NVMe | KV={}/{} (GPU {:.1} MiB, CPU {:.0} MiB) | VRAM allocated: {:.1} MiB | RAM weights: {:.0} MiB + arenas {:.0} MiB | Trunk: {:.1} MB/tok",
             t_load.elapsed().as_secs_f64(),
             gpu_layer_count,
             b_str,
             ram_layer_count,
             nvme_layer_count,
+            kv.k_type.name(),
+            kv.v_type.name(),
+            gpu_kv_bytes as f64 / 1048576.0,
+            cpu_kv_bytes as f64 / 1048576.0,
             vram_used_mb,
             used_ram_for_dense as f64 / 1048576.0,
             arena_pair_bytes as f64 / 1048576.0,
-            cpu_kv_bytes as f64 / 1048576.0,
             trunk_bytes as f64 / 1e6
         );
 
@@ -1925,6 +2000,8 @@ impl LlmModel {
             self.cfg.yarn_beta_slow,
             self.cfg.rope_orig_ctx as i32,
             self.cfg.rope_mode,
+            self.kv.k_type.code(),
+            self.kv.v_type.code(),
             stream,
         )?;
 
@@ -1949,6 +2026,8 @@ impl LlmModel {
             win,
             scale,
             b_i32,
+            self.kv.k_type.code(),
+            self.kv.v_type.code(),
             stream,
         )?;
 
@@ -2239,7 +2318,9 @@ impl LlmModel {
             self.kv.pos = start_pos + 1;
             stats.t_gpu_trunk_s += dur_s(t_gpu.elapsed());
             stats.vram_bytes_read += self.trunk_vram_bytes_per_tok;
-            let cur_kv_bytes = (self.kv.pos * kv_dim_global * 2 * 2 * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
+            let kv_row_b = self.kv.k_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim)
+                + self.kv.v_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim);
+            let cur_kv_bytes = (self.kv.pos * kv_row_b * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
             stats.vram_bytes_read += cur_kv_bytes;
 
             if greedy_gpu_only {
@@ -2663,7 +2744,9 @@ impl LlmModel {
 
             self.kv.pos = start_pos + b_cnt;
             stats.vram_bytes_read += self.trunk_vram_bytes_per_tok;
-            let cur_kv_bytes = (self.kv.pos * kv_dim_global * 2 * 2 * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
+            let kv_row_b = self.kv.k_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim)
+                + self.kv.v_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim);
+            let cur_kv_bytes = (self.kv.pos * kv_row_b * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
             stats.vram_bytes_read += cur_kv_bytes;
             stats.t_gpu_trunk_s += dur_s(t_head.elapsed());
             if greedy_gpu_only {
@@ -2694,7 +2777,9 @@ impl LlmModel {
         self.kv.pos = start_pos + b_cnt;
         if is_decode {
             stats.vram_bytes_read += self.trunk_vram_bytes_per_tok;
-            let cur_kv_bytes = (self.kv.pos * kv_dim_global * 2 * 2 * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
+            let kv_row_b = self.kv.k_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim)
+                + self.kv.v_type.row_bytes(self.cfg.n_kv_heads, self.cfg.head_dim);
+            let cur_kv_bytes = (self.kv.pos * kv_row_b * self.kv.k_layers.iter().filter(|x| x.is_some()).count()) as u64;
             stats.vram_bytes_read += cur_kv_bytes;
         }
 
@@ -3873,7 +3958,8 @@ impl LlmModel {
 
             if is_decode {
                 let layer_bytes: usize = exact_lens.iter().sum();
-                let cpu_kv_read = if skip_attn { 0 } else { (start_pos + b_cnt) * kv_dim * 2 * 2 };
+                let kv_row_b = self.kv.k_type.row_bytes(kv_heads, hd) + self.kv.v_type.row_bytes(kv_heads, hd);
+                let cpu_kv_read = if skip_attn { 0 } else { (start_pos + b_cnt) * kv_row_b };
                 stats.ram_bytes_read += (layer_bytes + cpu_kv_read) as u64;
             }
 
@@ -4017,7 +4103,11 @@ impl LlmModel {
                 });
             }
 
-            // K-Norm + RoPE(K) + CPU FP16 KV Cache Update (zero PCIe/WDDM roundtrips!)
+            // K-Norm + RoPE(K) + CPU KV Cache Update (F16 / Q8_0 / Q5_0 / Q4_0 / Q4_1)
+            let k_type = self.kv.k_type;
+            let v_type = self.kv.v_type;
+            let k_row_b = k_type.row_bytes(kv_heads, hd);
+            let v_row_b = v_type.row_bytes(kv_heads, hd);
             let k_cache = self.kv.k_cpu_layers[l].as_mut().unwrap();
             let v_cache = self.kv.v_cpu_layers[l].as_mut().unwrap();
             for bi in 0..b_cnt {
@@ -4036,12 +4126,23 @@ impl LlmModel {
                     let sl = &mut self.cpu_k[(bi * kv_heads + h) * hd..(bi * kv_heads + h + 1) * hd];
                     cpu_apply_rope_head(sl, pos, &self.cfg);
                 }
-                let dst_off = pos * kv_dim;
-                f32_slice_to_f16_fast(&self.cpu_k[bi * kv_dim..(bi + 1) * kv_dim], &mut k_cache[dst_off..dst_off + kv_dim]);
-                f32_slice_to_f16_fast(&self.cpu_v[bi * kv_dim..(bi + 1) * kv_dim], &mut v_cache[dst_off..dst_off + kv_dim]);
+                if k_type == KvQuant::F16 && v_type == KvQuant::F16 {
+                    let dst_off = pos * kv_dim;
+                    f32_slice_to_f16_fast(&self.cpu_k[bi * kv_dim..(bi + 1) * kv_dim], &mut k_cache[dst_off..dst_off + kv_dim]);
+                    f32_slice_to_f16_fast(&self.cpu_v[bi * kv_dim..(bi + 1) * kv_dim], &mut v_cache[dst_off..dst_off + kv_dim]);
+                } else {
+                    let kc_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(k_cache.as_mut_ptr() as *mut u8, k_cache.len() * 2)
+                    };
+                    let vc_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(v_cache.as_mut_ptr() as *mut u8, v_cache.len() * 2)
+                    };
+                    kv_quantize_cpu(k_type, &self.cpu_k[bi * kv_dim..(bi + 1) * kv_dim], &mut kc_bytes[pos * k_row_b..(pos + 1) * k_row_b]);
+                    kv_quantize_cpu(v_type, &self.cpu_v[bi * kv_dim..(bi + 1) * kv_dim], &mut vc_bytes[pos * v_row_b..(pos + 1) * v_row_b]);
+                }
             }
 
-            // BARRIER 2: Parallel Q-Norm + RoPE(Q) + F16C AVX2 GQA Attention over all (bi, qh) heads!
+            // BARRIER 2: Parallel Q-Norm + RoPE(Q) + CPU GQA Attention over all (bi, qh) heads!
             {
                 let total_qh = b_cnt * n_heads;
                 let q_ptr = self.cpu_q.as_mut_ptr() as usize;
@@ -4049,6 +4150,8 @@ impl LlmModel {
                 let q_norm_ref = meta.attn_q_norm.as_deref();
                 let kc_slice: &[u16] = k_cache.as_slice();
                 let vc_slice: &[u16] = v_cache.as_slice();
+                let kc_bytes: &[u8] = unsafe { std::slice::from_raw_parts(kc_slice.as_ptr() as *const u8, kc_slice.len() * 2) };
+                let vc_bytes: &[u8] = unsafe { std::slice::from_raw_parts(vc_slice.as_ptr() as *const u8, vc_slice.len() * 2) };
                 let cfg_ref = &self.cfg;
 
                 self.cpu_pool.parallel_for(|tid, nt| {
@@ -4076,10 +4179,18 @@ impl LlmModel {
                         }
                         cpu_apply_rope_head(q_sl, cur_pos, cfg_ref);
                         let out_sl = unsafe { std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(head_off), hd) };
-                        if cur_pos + 1 <= stack_scores.len() {
-                            cpu_gqa_attention_head_slice(q_sl, kc_slice, vc_slice, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, &mut stack_scores[..cur_pos + 1]);
+                        let sc_buf = if cur_pos + 1 <= stack_scores.len() {
+                            &mut stack_scores[..cur_pos + 1]
                         } else {
-                            cpu_gqa_attention_head(q_sl, kc_slice, vc_slice, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, &mut heap_scores);
+                            if heap_scores.len() < cur_pos + 1 {
+                                heap_scores.resize(cur_pos + 1, 0.0);
+                            }
+                            &mut heap_scores[..cur_pos + 1]
+                        };
+                        if k_type == KvQuant::F16 && v_type == KvQuant::F16 {
+                            cpu_gqa_attention_head_slice(q_sl, kc_slice, vc_slice, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, sc_buf);
+                        } else {
+                            cpu_gqa_attention_head_kvq_slice(q_sl, kc_bytes, vc_bytes, k_type, v_type, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, sc_buf);
                         }
                     }
                 });

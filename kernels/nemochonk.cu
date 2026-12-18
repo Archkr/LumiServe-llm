@@ -736,10 +736,61 @@ extern "C" __global__ void nemochonk_dsa_indexer_scores(
 //     Attends ONLY to `topk_idx[b, 0..n_sel]`! Supports optional fused Q8_1 output!
 //     Grid: (n_q_heads, B), Block: (128) (4 warps cooperate over top-K indices)
 // ============================================================================
+template <int FixedK, int FixedV>
+__device__ __forceinline__ void nc_dsa_sparse_mqa_loop(
+    const float* __restrict__ s_q,
+    const void* __restrict__ K_cache,
+    const void* __restrict__ V_cache,
+    const int* __restrict__ idx_row,
+    int k_type,
+    int v_type,
+    int n_kv_heads,
+    int kh,
+    int head_dim,
+    int reps,
+    int n_sel,
+    int warp_id,
+    int lane,
+    float scale,
+    float& m_w,
+    float& l_w,
+    float (&o_reg)[8]
+) {
+    for (int j = warp_id; j < n_sel; j += 4) {
+        int t = idx_row[j];
+        if (t < 0) continue;
+        size_t head_row = (size_t)t * n_kv_heads + kh;
+
+        float dot = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            int d = lane + (r << 5);
+            if (d < head_dim) {
+                float kv = kv_warp_load<FixedK>(K_cache, k_type, head_row, head_dim, r, lane);
+                dot = fmaf(s_q[d], kv, dot);
+            }
+        }
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        float m_new = fmaxf(m_w, score);
+        float alpha = expf(m_w - m_new);
+        float p = expf(score - m_new);
+        l_w = l_w * alpha + p;
+        for (int r = 0; r < reps; ++r) {
+            int d = lane + (r << 5);
+            if (d < head_dim) {
+                float vv = kv_warp_load<FixedV>(V_cache, v_type, head_row, head_dim, r, lane);
+                o_reg[r] = fmaf(p, vv, o_reg[r] * alpha);
+            }
+        }
+        m_w = m_new;
+    }
+}
+
 extern "C" __global__ void nemochonk_dsa_sparse_mqa_f16(
     const float* __restrict__ Q,          // [B, n_q_heads, head_dim]
-    const __half* __restrict__ K_cache,   // [max_seq, n_kv_heads, head_dim]
-    const __half* __restrict__ V_cache,   // [max_seq, n_kv_heads, head_dim]
+    const void* __restrict__ K_cache,     // [max_seq, n_kv_heads, head_dim] (k_type)
+    const void* __restrict__ V_cache,     // [max_seq, n_kv_heads, head_dim] (v_type)
     const int* __restrict__ topk_idx,     // [B, topk_stride]
     float* __restrict__ out,              // [B, n_q_heads, head_dim] (optional)
     block_q8_1* __restrict__ out_q8,      // [B, n_q_heads * (head_dim / 32)] (optional)
@@ -748,7 +799,9 @@ extern "C" __global__ void nemochonk_dsa_sparse_mqa_f16(
     int head_dim,
     int n_sel,
     int topk_stride,
-    float scale
+    float scale,
+    int k_type,
+    int v_type
 ) {
     int qh = blockIdx.x;
     int b = blockIdx.y;
@@ -771,37 +824,18 @@ extern "C" __global__ void nemochonk_dsa_sparse_mqa_f16(
     float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     int reps = (head_dim + 31) >> 5;
 
-    size_t kv_stride = (size_t)n_kv_heads * head_dim;
-    size_t kh_off = (size_t)kh * head_dim;
     const int* idx_row = topk_idx + (size_t)b * topk_stride;
 
-    for (int j = warp_id; j < n_sel; j += 4) {
-        int t = idx_row[j];
-        if (t < 0) continue;
-        const __half* k_ptr = K_cache + (size_t)t * kv_stride + kh_off;
-        const __half* v_ptr = V_cache + (size_t)t * kv_stride + kh_off;
-
-        float dot = 0.0f;
-        for (int r = 0; r < reps; ++r) {
-            int d = lane + (r << 5);
-            if (d < head_dim) {
-                dot = fmaf(s_q[d], __half2float(k_ptr[d]), dot);
-            }
-        }
-        dot = warp_reduce_sum(dot);
-        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
-
-        float m_new = fmaxf(m_w, score);
-        float alpha = expf(m_w - m_new);
-        float p = expf(score - m_new);
-        l_w = l_w * alpha + p;
-        for (int r = 0; r < reps; ++r) {
-            int d = lane + (r << 5);
-            if (d < head_dim) {
-                o_reg[r] = fmaf(p, __half2float(v_ptr[d]), o_reg[r] * alpha);
-            }
-        }
-        m_w = m_new;
+    if (k_type == KV_F16 && v_type == KV_F16) {
+        nc_dsa_sparse_mqa_loop<KV_F16, KV_F16>(s_q, K_cache, V_cache, idx_row, k_type, v_type, n_kv_heads, kh, head_dim, reps, n_sel, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q8_0 && v_type == KV_Q8_0) {
+        nc_dsa_sparse_mqa_loop<KV_Q8_0, KV_Q8_0>(s_q, K_cache, V_cache, idx_row, k_type, v_type, n_kv_heads, kh, head_dim, reps, n_sel, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q4_1 && v_type == KV_Q4_1) {
+        nc_dsa_sparse_mqa_loop<KV_Q4_1, KV_Q4_1>(s_q, K_cache, V_cache, idx_row, k_type, v_type, n_kv_heads, kh, head_dim, reps, n_sel, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else if (k_type == KV_Q8_0 && v_type == KV_Q4_1) {
+        nc_dsa_sparse_mqa_loop<KV_Q8_0, KV_Q4_1>(s_q, K_cache, V_cache, idx_row, k_type, v_type, n_kv_heads, kh, head_dim, reps, n_sel, warp_id, lane, scale, m_w, l_w, o_reg);
+    } else {
+        nc_dsa_sparse_mqa_loop<-1, -1>(s_q, K_cache, V_cache, idx_row, k_type, v_type, n_kv_heads, kh, head_dim, reps, n_sel, warp_id, lane, scale, m_w, l_w, o_reg);
     }
 
     __shared__ float s_m[4];

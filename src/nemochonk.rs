@@ -9,7 +9,7 @@ use crate::gpu_ops::{GpuKernels, NemoMoeDownArgs16, NemoMoeUpArgs16};
 use crate::model::{GpuWeight, LoadOptions};
 use crate::profiler::{RunStats, dur_s, get_process_ram_bytes, get_system_ram_bytes};
 use crate::quant::{
-    CpuPool, CpuQ8Block, GgmlType, dequantize_row, quantize_f32_to_cpu_q8,
+    CpuPool, CpuQ8Block, GgmlType, KvQuant, dequantize_row, quantize_f32_to_cpu_q8,
     vec_dot_quant_2row_b1_dispatched, vec_dot_quant_multi_dispatched,
 };
 use crate::sampler::Sampler;
@@ -693,6 +693,8 @@ pub struct NemoChonkModel {
     attn_k_caches: Vec<GpuBuf>,
     attn_v_caches: Vec<GpuBuf>,
     idx_k_caches: Vec<GpuBuf>, // non-empty iff max_seq > indexer_top_k
+    kv_type_k: KvQuant,
+    kv_type_v: KvQuant,
     pub kv_pos: usize,
     pub max_seq: usize,
     tok_history: Vec<u32>,
@@ -841,6 +843,14 @@ impl NemoChonkModel {
             (logical / 2).clamp(2, 16)
         };
         let cpu_pool = Arc::new(CpuPool::new(cpu_threads));
+        let kv_type_k = opts.kv_type_k;
+        let kv_type_v = opts.kv_type_v;
+        if (kv_type_k != KvQuant::F16 || kv_type_v != KvQuant::F16) && (cfg.head_dim & 31) != 0 {
+            return Err(format!(
+                "Quantized KV cache ({}/{}) requires head_dim % 32 == 0, got {}",
+                kv_type_k.name(), kv_type_v.name(), cfg.head_dim
+            ));
+        }
         let max_seq = opts.max_ctx.max(64);
         let spec_batch = 8usize;
         // Micro-batch `max_batch` stays compact (<=128) so layer-by-layer streaming prefill gets
@@ -990,9 +1000,10 @@ impl NemoChonkModel {
                     (None, None, None, None, None, None, None)
                 };
 
-                let kv_bytes = max_seq * cfg.n_kv_heads_per_layer[il] * cfg.head_dim * 2;
-                let kc = GpuBuf::alloc(&cuda, kv_bytes)?;
-                let vc = GpuBuf::alloc(&cuda, kv_bytes)?;
+                let kv_k_bytes = kv_type_k.cache_bytes(max_seq, cfg.n_kv_heads_per_layer[il], cfg.head_dim);
+                let kv_v_bytes = kv_type_v.cache_bytes(max_seq, cfg.n_kv_heads_per_layer[il], cfg.head_dim);
+                let kc = GpuBuf::alloc(&cuda, kv_k_bytes)?;
+                let vc = GpuBuf::alloc(&cuda, kv_v_bytes)?;
                 cuda.memset_zero(kc.ptr, kc.bytes)?;
                 cuda.memset_zero(vc.ptr, vc.bytes)?;
                 attn_k_caches.push(kc);
@@ -1107,9 +1118,10 @@ impl NemoChonkModel {
             let shexp_down = load_weight_shard(&cuda, &mut load_reader, &mut stage, &gguf, &format!("blk.{il}.ffn_down_shexp.weight"))?;
             let (up_ty, down_ty, locs) = build_nemo_expert_locs(&gguf, il, cfg.n_experts)?;
 
-            let kv_bytes = max_seq * cfg.n_kv_heads_per_layer[il] * cfg.head_dim * 2;
-            let k_cache = GpuBuf::alloc(&cuda, kv_bytes)?;
-            let v_cache = GpuBuf::alloc(&cuda, kv_bytes)?;
+            let kv_k_bytes = kv_type_k.cache_bytes(max_seq, cfg.n_kv_heads_per_layer[il], cfg.head_dim);
+            let kv_v_bytes = kv_type_v.cache_bytes(max_seq, cfg.n_kv_heads_per_layer[il], cfg.head_dim);
+            let k_cache = GpuBuf::alloc(&cuda, kv_k_bytes)?;
+            let v_cache = GpuBuf::alloc(&cuda, kv_v_bytes)?;
             cuda.memset_zero(k_cache.ptr, k_cache.bytes)?;
             cuda.memset_zero(v_cache.ptr, v_cache.bytes)?;
 
@@ -1224,10 +1236,16 @@ impl NemoChonkModel {
             ram_exp_cache.total_bytes() as f64 / 1048576.0,
             100.0 * ram_exp_cache.capacity_slots() as f64 / total_exps.max(1) as f64,
         );
+        let kv_total_bytes: usize = attn_k_caches.iter().map(|b| b.bytes).sum::<usize>()
+            + attn_v_caches.iter().map(|b| b.bytes).sum::<usize>()
+            + mtp.as_ref().map_or(0, |m| m.k_cache.bytes + m.v_cache.bytes);
         eprintln!(
-            "[load] Ready in {:.2}s | VRAM allocated: {:.1} MiB | Trunk: {:.1} MB/tok",
+            "[load] Ready in {:.2}s | VRAM allocated: {:.1} MiB (KV {}/{}: {:.1} MiB) | Trunk: {:.1} MB/tok",
             dur_s(t0.elapsed()),
             cuda.allocated_bytes() as f64 / 1048576.0,
+            kv_type_k.name(),
+            kv_type_v.name(),
+            kv_total_bytes as f64 / 1048576.0,
             trunk_vram_bytes as f64 / 1e6,
         );
 
@@ -1266,6 +1284,8 @@ impl NemoChonkModel {
             attn_k_caches,
             attn_v_caches,
             idx_k_caches,
+            kv_type_k,
+            kv_type_v,
             kv_pos: 0,
             max_seq,
             tok_history: Vec::with_capacity(max_seq),
@@ -2045,11 +2065,12 @@ impl NemoChonkModel {
         self.kernels.gemv(&self.cuda, wk.ty, wk.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_k.ptr, 0, kv_dim, dim, b_i32, false, stream)?;
         self.kernels.gemv(&self.cuda, wv.ty, wv.buf.ptr, self.scratch.cur.ptr, self.scratch.cur_q8.ptr, self.scratch.gdp_v.ptr, 0, kv_dim, dim, b_i32, false, stream)?;
 
-        // 2. Append K, V into FP16 KV cache
+        // 2. Append K, V into KV cache
         self.kernels.kv_update_f16(
             &self.cuda, self.scratch.gdp_k.ptr, self.scratch.gdp_v.ptr,
             self.attn_k_caches[attn_idx].ptr, self.attn_v_caches[attn_idx].ptr,
-            hkv, hd, start_pos as i32, 0, self.max_seq as i32, b_i32, stream,
+            hkv, hd, start_pos as i32, 0, self.max_seq as i32, b_i32,
+            self.kv_type_k.code(), self.kv_type_v.code(), stream,
         )?;
 
         // 3. If max_seq > indexer_top_k, ALWAYS store indexer key `ik = LayerNorm(idx_k @ cur)` into idx_k_cache!
@@ -2076,7 +2097,8 @@ impl NemoChonkModel {
                 &self.cuda, self.scratch.gdp_q.ptr,
                 self.attn_k_caches[attn_idx].ptr, self.attn_v_caches[attn_idx].ptr,
                 0, 0, wo_f32, wo_q8,
-                h, hkv, hd, start_pos as i32, 0, 0, scale, b_i32, stream,
+                h, hkv, hd, start_pos as i32, 0, 0, scale, b_i32,
+                self.kv_type_k.code(), self.kv_type_v.code(), stream,
             )?;
         } else {
             // Long-context DSA (> 2048): score all visible keys with Lightning Indexer -> select top-K -> sparse MQA!
@@ -2186,7 +2208,8 @@ impl NemoChonkModel {
                     &self.cuda, sub_q_ptr,
                     self.attn_k_caches[attn_idx].ptr, self.attn_v_caches[attn_idx].ptr,
                     tk_buf.ptr, sub_wo_f32, sub_wo_q8,
-                    h, hkv, hd, top_k as i32, top_k as i32, scale, sub_b as i32, stream,
+                    h, hkv, hd, top_k as i32, top_k as i32, scale, sub_b as i32,
+                    self.kv_type_k.code(), self.kv_type_v.code(), stream,
                 )?;
                 bi0 += sub_b;
             }
@@ -3264,7 +3287,8 @@ impl NemoChonkModel {
             self.kernels.kv_update_f16(
                 &self.cuda, self.scratch.gdp_k.ptr, self.scratch.gdp_v.ptr,
                 m.k_cache.ptr, m.v_cache.ptr,
-                hkv, hd, mtp_start_pos as i32, 0, self.max_seq as i32, b_i32, stream,
+                hkv, hd, mtp_start_pos as i32, 0, self.max_seq as i32, b_i32,
+                self.kv_type_k.code(), self.kv_type_v.code(), stream,
             )?;
         }
 
@@ -3285,7 +3309,8 @@ impl NemoChonkModel {
             let wo_f32 = if m.wo.ty.uses_q8_1_gpu() { 0 } else { self.scratch.gdp_out.ptr };
             self.kernels.gqa_attention_f16(
                 &self.cuda, self.scratch.gdp_q.ptr, m.k_cache.ptr, m.v_cache.ptr,
-                0, 0, wo_f32, wo_q8, h, hkv, hd, mtp_start_pos as i32, 0, 0, scale, b_i32, stream,
+                0, 0, wo_f32, wo_q8, h, hkv, hd, mtp_start_pos as i32, 0, 0, scale, b_i32,
+                self.kv_type_k.code(), self.kv_type_v.code(), stream,
             )?;
             self.kernels.gemv(&self.cuda, m.wo.ty, m.wo.buf.ptr, wo_f32, wo_q8, self.scratch.blk_out.ptr, 0, dim as i32, q_dim, b_i32, false, stream)?;
             self.cuda.d2d_async(self.scratch.mtp_attn_res.ptr, self.scratch.mtp_x.ptr, b_cnt * dim * 4, stream)?;

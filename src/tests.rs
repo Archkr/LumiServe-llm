@@ -331,9 +331,9 @@ fn test_cuda_rmsnorm_rope_gqa_attention_and_sinks() {
     let d_vc = GpuBuf::alloc(&cuda, max_seq * n_kv * hd * 2).unwrap();
     let d_attn_out = GpuBuf::alloc(&cuda, seq_len * n_q * hd * 4).unwrap();
 
-    kernels.kv_update_f16(&cuda, d_ks.ptr, d_vs.ptr, d_kc.ptr, d_vc.ptr, n_kv as i32, hd as i32, 0, 0, max_seq as i32, seq_len as i32, cuda.compute_stream).unwrap();
+    kernels.kv_update_f16(&cuda, d_ks.ptr, d_vs.ptr, d_kc.ptr, d_vc.ptr, n_kv as i32, hd as i32, 0, 0, max_seq as i32, seq_len as i32, 0, 0, cuda.compute_stream).unwrap();
     let scale = 1.0 / (hd as f32).sqrt();
-    kernels.gqa_attention_f16(&cuda, d_qs.ptr, d_kc.ptr, d_vc.ptr, d_sinks.ptr, 0, d_attn_out.ptr, 0, n_q as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, cuda.compute_stream).unwrap();
+    kernels.gqa_attention_f16(&cuda, d_qs.ptr, d_kc.ptr, d_vc.ptr, d_sinks.ptr, 0, d_attn_out.ptr, 0, n_q as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, 0, 0, cuda.compute_stream).unwrap();
     cuda.sync_stream(cuda.compute_stream).unwrap();
 
     let mut attn_gpu = vec![0.0f32; seq_len * n_q * hd];
@@ -725,8 +725,8 @@ fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
             0, 0, seq_len as i32, cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 4096,
             rope_mode, cuda.compute_stream,
         ).unwrap();
-        kernels.kv_update_f16(&cuda, d_k.ptr, d_v.ptr, d_kc.ptr, d_vc.ptr, n_kv as i32, hd as i32, 0, 0, max_seq as i32, seq_len as i32, cuda.compute_stream).unwrap();
-        kernels.gqa_attention_f16(&cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, 0, d_out.ptr, 0, n_heads as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, cuda.compute_stream).unwrap();
+        kernels.kv_update_f16(&cuda, d_k.ptr, d_v.ptr, d_kc.ptr, d_vc.ptr, n_kv as i32, hd as i32, 0, 0, max_seq as i32, seq_len as i32, 0, 0, cuda.compute_stream).unwrap();
+        kernels.gqa_attention_f16(&cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, 0, d_out.ptr, 0, n_heads as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, 0, 0, cuda.compute_stream).unwrap();
         cuda.sync_stream(cuda.compute_stream).unwrap();
         let mut gpu_out = vec![0.0f32; seq_len * n_heads * hd];
         cuda.d2h(unsafe { std::slice::from_raw_parts_mut(gpu_out.as_mut_ptr() as *mut u8, gpu_out.len() * 4) }, d_out.ptr).unwrap();
@@ -836,11 +836,11 @@ fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
     kernels.qk_norm_rope_kv_update_f16(
         &cuda, d_q.ptr, d_k.ptr, d_v.ptr, d_qnw.ptr, d_knw.ptr, d_kc.ptr, d_vc.ptr,
         n_q as i32, n_kv as i32, hd as i32, rope_dim as i32, eps, 0, 0, max_seq as i32,
-        seq_len as i32, base, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, 0, cuda.compute_stream,
+        seq_len as i32, base, 1.0, 0.0, 1.0, 32.0, 1.0, 4096, 0, 0, 0, cuda.compute_stream,
     ).unwrap();
     kernels.gqa_attention_f16(
         &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, d_gate.ptr, d_out_f32.ptr, d_out_q8.ptr,
-        n_q as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, cuda.compute_stream,
+        n_q as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32, 0, 0, cuda.compute_stream,
     ).unwrap();
 
     // Feed fused out_q8 directly into Q8_0 output projection!
@@ -1446,11 +1446,11 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
         kernels.qk_norm_rope_kv_update_f16(
             &cuda, d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr, d_kc.ptr, d_vc.ptr,
             h as i32, hkv as i32, hd as i32, rdim as i32, eps,
-            start_pos as i32, 0, max_seq as i32, b as i32, base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+            start_pos as i32, 0, max_seq as i32, b as i32, base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, 0, 0, stream,
         ).unwrap();
         kernels.gqa_attention_f16(
             &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, d_gate.ptr, d_out_f.ptr, d_out_q8.ptr,
-            h as i32, hkv as i32, hd as i32, start_pos as i32, 0, 0, scale, b as i32, stream,
+            h as i32, hkv as i32, hd as i32, start_pos as i32, 0, 0, scale, b as i32, 0, 0, stream,
         ).unwrap();
         kernels.gemv(&cuda, GgmlType::Q8_0, d_wo.ptr, 0, d_out_q8.ptr, d_wo_out.ptr, 0, wo_rows as i32, wo_cols as i32, b as i32, false, stream).unwrap();
         cuda.sync_stream(stream).unwrap();
@@ -2079,7 +2079,7 @@ fn test_nemochonk_kernels_and_routing_vs_fp32_ref() {
         let d_tk = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(topk_idx.as_ptr() as *const u8, topk_idx.len() * 4) }).unwrap();
         let d_mqa_out = GpuBuf::alloc(&cuda, b * h_q * hd * 4).unwrap();
 
-        kernels.nc_dsa_sparse_mqa_f16(&cuda, d_q_mqa.ptr, d_kc_mqa.ptr, d_vc_mqa.ptr, d_tk.ptr, d_mqa_out.ptr, 0, h_q as i32, h_kv as i32, hd as i32, top_k as i32, top_k as i32, scale, b as i32, stream).unwrap();
+        kernels.nc_dsa_sparse_mqa_f16(&cuda, d_q_mqa.ptr, d_kc_mqa.ptr, d_vc_mqa.ptr, d_tk.ptr, d_mqa_out.ptr, 0, h_q as i32, h_kv as i32, hd as i32, top_k as i32, top_k as i32, scale, b as i32, 0, 0, stream).unwrap();
         cuda.sync_stream(stream).unwrap();
 
         let mut got_mqa = vec![0.0f32; b * h_q * hd];
@@ -2288,4 +2288,135 @@ fn test_server_json_streaming_and_chat_format() {
         formatted,
         "[SYSTEM_PROMPT]Sys1\n\nSys2[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]greet[/THINK]Hello!</s>[INST]Next[/INST]Sure,"
     );
+}
+
+#[test]
+fn test_kv_cache_quants_gpu_and_cpu() {
+    use crate::model::cpu_gqa_attention_head_kvq_slice;
+    use crate::quant::{KvQuant, kv_quantize_cpu};
+
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = GpuKernels::load(&cuda).expect("PTX load failed");
+    let stream = cuda.compute_stream;
+
+    let mut seed = 0x5150_cafe_1234_5678u64;
+    let (seq_len, max_seq, n_q, n_kv, hd) = (17usize, 32usize, 8usize, 2usize, 256usize);
+    let q: Vec<f32> = (0..seq_len * n_q * hd).map(|_| pseudo_rng(&mut seed) * 0.7).collect();
+    let k: Vec<f32> = (0..seq_len * n_kv * hd).map(|_| pseudo_rng(&mut seed) * 0.7 + 0.15).collect();
+    let v: Vec<f32> = (0..seq_len * n_kv * hd).map(|_| pseudo_rng(&mut seed) * 0.7 - 0.10).collect();
+
+    // FP32 reference causal GQA
+    let kv_group = n_q / n_kv;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut ref_out = vec![0.0f32; seq_len * n_q * hd];
+    for b in 0..seq_len {
+        for qh in 0..n_q {
+            let kh = qh / kv_group;
+            let qv = &q[(b * n_q + qh) * hd..(b * n_q + qh + 1) * hd];
+            let mut scores = vec![0.0f32; b + 1];
+            let mut mx = f32::NEG_INFINITY;
+            for t in 0..=b {
+                let kv = &k[(t * n_kv + kh) * hd..(t * n_kv + kh + 1) * hd];
+                let s: f32 = qv.iter().zip(kv.iter()).map(|(a, c)| a * c).sum::<f32>() * scale;
+                scores[t] = s;
+                mx = mx.max(s);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+            let out_sl = &mut ref_out[(b * n_q + qh) * hd..(b * n_q + qh + 1) * hd];
+            for t in 0..=b {
+                let w = scores[t] / sum;
+                let vv = &v[(t * n_kv + kh) * hd..(t * n_kv + kh + 1) * hd];
+                for d in 0..hd { out_sl[d] += w * vv[d]; }
+            }
+        }
+    }
+
+    let d_q = GpuBuf::from_f32(&cuda, &q).unwrap();
+    let d_k = GpuBuf::from_f32(&cuda, &k).unwrap();
+    let d_v = GpuBuf::from_f32(&cuda, &v).unwrap();
+    let d_out = GpuBuf::alloc(&cuda, seq_len * n_q * hd * 4).unwrap();
+
+    let cases = [
+        (KvQuant::F16,  KvQuant::F16,  0.002f32, 1e-5f32),
+        (KvQuant::Q8_0, KvQuant::Q8_0, 0.006f32, 1e-5f32),
+        (KvQuant::Q5_0, KvQuant::Q5_0, 0.035f32, 1e-5f32),
+        (KvQuant::Q4_1, KvQuant::Q4_1, 0.055f32, 1e-5f32),
+        (KvQuant::Q4_0, KvQuant::Q4_0, 0.075f32, 1e-5f32),
+        (KvQuant::Q8_0, KvQuant::Q4_1, 0.055f32, 1e-5f32),
+    ];
+
+    for (kt, vt, max_ref_tol, max_cpu_gpu_tol) in cases {
+        let kc_bytes = kt.cache_bytes(max_seq, n_kv, hd);
+        let vc_bytes = vt.cache_bytes(max_seq, n_kv, hd);
+        let d_kc = GpuBuf::alloc(&cuda, kc_bytes).unwrap();
+        let d_vc = GpuBuf::alloc(&cuda, vc_bytes).unwrap();
+
+        kernels.kv_update_f16(
+            &cuda, d_k.ptr, d_v.ptr, d_kc.ptr, d_vc.ptr,
+            n_kv as i32, hd as i32, 0, 0, max_seq as i32, seq_len as i32,
+            kt.code(), vt.code(), stream,
+        ).unwrap();
+        kernels.gqa_attention_f16(
+            &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, 0, d_out.ptr, 0,
+            n_q as i32, n_kv as i32, hd as i32, 0, 0, 0, scale, seq_len as i32,
+            kt.code(), vt.code(), stream,
+        ).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut gpu_out = vec![0.0f32; seq_len * n_q * hd];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(gpu_out.as_mut_ptr() as *mut u8, gpu_out.len() * 4) }, d_out.ptr).unwrap();
+
+        // CPU quantized codec parity check
+        let mut kc_cpu = vec![0u8; kc_bytes];
+        let mut vc_cpu = vec![0u8; vc_bytes];
+        let k_rb = kt.row_bytes(n_kv, hd);
+        let v_rb = vt.row_bytes(n_kv, hd);
+        for t in 0..seq_len {
+            kv_quantize_cpu(kt, &k[t * n_kv * hd..(t + 1) * n_kv * hd], &mut kc_cpu[t * k_rb..(t + 1) * k_rb]);
+            kv_quantize_cpu(vt, &v[t * n_kv * hd..(t + 1) * n_kv * hd], &mut vc_cpu[t * v_rb..(t + 1) * v_rb]);
+        }
+        let mut max_ref_err = 0.0f32;
+        let mut max_cg_err = 0.0f32;
+        let mut sc_buf = vec![0.0f32; seq_len];
+        let mut cpu_head = vec![0.0f32; hd];
+        for b in 0..seq_len {
+            for qh in 0..n_q {
+                let kh = qh / kv_group;
+                let off = (b * n_q + qh) * hd;
+                cpu_gqa_attention_head_kvq_slice(
+                    &q[off..off + hd], &kc_cpu, &vc_cpu, kt, vt, n_kv, kh, hd, 0, b, scale, &mut cpu_head, &mut sc_buf[..=b],
+                );
+                for d in 0..hd {
+                    max_ref_err = max_ref_err.max((gpu_out[off + d] - ref_out[off + d]).abs());
+                    max_cg_err = max_cg_err.max((gpu_out[off + d] - cpu_head[d]).abs());
+                }
+            }
+        }
+        eprintln!(
+            "  [KV {}/{} HD=256] ref_err={:.4} | cpu_vs_gpu_err={:.2e} | bytes/tok={}",
+            kt.name(), vt.name(), max_ref_err, max_cg_err, k_rb + v_rb,
+        );
+        assert!(max_ref_err < max_ref_tol, "KV {}/{} ref err too high: {max_ref_err}", kt.name(), vt.name());
+        assert!(max_cg_err < max_cpu_gpu_tol, "KV {}/{} CPU/GPU mismatch: {max_cg_err}", kt.name(), vt.name());
+
+        // Also validate NemoChonk DSA Sparse MQA on the same quantized KV buffers (selecting all visible indices)
+        let top_k = seq_len;
+        let mut topk_idx = vec![-1i32; seq_len * top_k];
+        for b in 0..seq_len {
+            for t in 0..=b { topk_idx[b * top_k + t] = t as i32; }
+        }
+        let d_tk = GpuBuf::from_bytes(&cuda, unsafe { std::slice::from_raw_parts(topk_idx.as_ptr() as *const u8, topk_idx.len() * 4) }).unwrap();
+        let d_mqa = GpuBuf::alloc(&cuda, seq_len * n_q * hd * 4).unwrap();
+        kernels.nc_dsa_sparse_mqa_f16(
+            &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, d_tk.ptr, d_mqa.ptr, 0,
+            n_q as i32, n_kv as i32, hd as i32, top_k as i32, top_k as i32, scale,
+            seq_len as i32, kt.code(), vt.code(), stream,
+        ).unwrap();
+        cuda.sync_stream(stream).unwrap();
+        let mut mqa_out = vec![0.0f32; seq_len * n_q * hd];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(mqa_out.as_mut_ptr() as *mut u8, mqa_out.len() * 4) }, d_mqa.ptr).unwrap();
+        let max_mqa_diff: f32 = mqa_out.iter().zip(gpu_out.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(max_mqa_diff < 1e-5, "DSA Sparse MQA {}/{} diverged from GQA: {max_mqa_diff}", kt.name(), vt.name());
+    }
 }

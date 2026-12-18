@@ -70,6 +70,12 @@ struct __align__(2) block_q4_0 {
     uint8_t qs[16];
 };
 
+struct __align__(2) block_q4_1 {
+    __half d;
+    __half m;
+    uint8_t qs[16];
+};
+
 struct __align__(2) block_q5_0 {
     __half d;
     uint8_t qh[4];
@@ -163,6 +169,138 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
         v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, offset));
     }
     return v;
+}
+
+__device__ __forceinline__ float warp_reduce_min(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fminf(v, __shfl_down_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+// ============================================================================
+// Quantized KV Cache Codecs (block size = 32 elements = 1 CUDA warp)
+//   0 = F16  (64 B / 32 elems = 2.0000 B/elem)
+//   1 = Q8_0 (34 B / 32 elems = 1.0625 B/elem, symmetric int8)
+//   2 = Q5_0 (22 B / 32 elems = 0.6875 B/elem, symmetric int5)
+//   3 = Q4_0 (18 B / 32 elems = 0.5625 B/elem, symmetric int4)
+//   4 = Q4_1 (20 B / 32 elems = 0.6250 B/elem, asymmetric uint4 [min, max])
+// ============================================================================
+#define KV_F16  0
+#define KV_Q8_0 1
+#define KV_Q5_0 2
+#define KV_Q4_0 3
+#define KV_Q4_1 4
+
+__device__ __forceinline__ void kv_warp_store(
+    void* __restrict__ cache,
+    int kv_type,
+    size_t head_row_idx, // (size_t)pos * n_kv_heads + kh
+    int head_dim,
+    int d,               // thread element index [0 .. head_dim)
+    float val
+) {
+    if (kv_type == KV_F16) {
+        ((__half*)cache)[head_row_idx * (size_t)head_dim + (size_t)d] = __float2half(val);
+        return;
+    }
+    int lane = d & 31;
+    int sb = d >> 5;
+    size_t blk_idx = head_row_idx * (size_t)(head_dim >> 5) + (size_t)sb;
+
+    if (kv_type == KV_Q8_0) {
+        float amax = warp_reduce_max(fabsf(val));
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        float sc = amax / 127.0f;
+        float id = (sc > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(val * id)));
+        block_q8_0* blk = ((block_q8_0*)cache) + blk_idx;
+        blk->qs[lane] = (int8_t)q;
+        if (lane == 0) blk->d = __float2half(sc);
+    } else if (kv_type == KV_Q5_0) {
+        float amax = warp_reduce_max(fabsf(val));
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        float sc = amax / 15.0f;
+        float id = (sc > 0.0f) ? (15.0f / amax) : 0.0f;
+        int qi = max(-15, min(15, __float2int_rn(val * id)));
+        int q5 = qi + 16; // [1..31]
+        int lo4 = q5 & 0x0F;
+        int bit4 = (q5 >> 4) & 1;
+        uint32_t qh_mask = __ballot_sync(0xffffffffu, bit4 != 0);
+        int hi4 = __shfl_down_sync(0xffffffffu, lo4, 16);
+        block_q5_0* blk = ((block_q5_0*)cache) + blk_idx;
+        if (lane < 16) blk->qs[lane] = (uint8_t)(lo4 | (hi4 << 4));
+        if (lane < 4)  blk->qh[lane] = (uint8_t)((qh_mask >> (lane * 8)) & 0xFFu);
+        if (lane == 0) blk->d = __float2half(sc);
+    } else if (kv_type == KV_Q4_0) {
+        float amax = warp_reduce_max(fabsf(val));
+        amax = __shfl_sync(0xffffffffu, amax, 0);
+        float sc = amax / 7.0f;
+        float id = (sc > 0.0f) ? (7.0f / amax) : 0.0f;
+        int qi = max(-7, min(7, __float2int_rn(val * id)));
+        int q4 = qi + 8; // [1..15]
+        int hi4 = __shfl_down_sync(0xffffffffu, q4, 16);
+        block_q4_0* blk = ((block_q4_0*)cache) + blk_idx;
+        if (lane < 16) blk->qs[lane] = (uint8_t)((q4 & 0x0F) | ((hi4 & 0x0F) << 4));
+        if (lane == 0) blk->d = __float2half(sc);
+    } else { // KV_Q4_1
+        float vmin = warp_reduce_min(val);
+        float vmax = warp_reduce_max(val);
+        vmin = __shfl_sync(0xffffffffu, vmin, 0);
+        vmax = __shfl_sync(0xffffffffu, vmax, 0);
+        float span = vmax - vmin;
+        float sc = span / 15.0f;
+        float id = (sc > 0.0f) ? (15.0f / span) : 0.0f;
+        int q4 = max(0, min(15, __float2int_rn((val - vmin) * id)));
+        int hi4 = __shfl_down_sync(0xffffffffu, q4, 16);
+        block_q4_1* blk = ((block_q4_1*)cache) + blk_idx;
+        if (lane < 16) blk->qs[lane] = (uint8_t)((q4 & 0x0F) | ((hi4 & 0x0F) << 4));
+        if (lane == 0) {
+            blk->d = __float2half(sc);
+            blk->m = __float2half(vmin);
+        }
+    }
+}
+
+template <int FixedType>
+__device__ __forceinline__ float kv_warp_load(
+    const void* __restrict__ cache,
+    int runtime_type,
+    size_t head_row_idx, // (size_t)t * n_kv_heads + kh
+    int head_dim,
+    int sb,              // 32-elem sub-block index r
+    int lane             // [0..31]
+) {
+    const int ty = (FixedType >= 0) ? FixedType : runtime_type;
+    if (ty == KV_F16) {
+        int d = (sb << 5) + lane;
+        return (d < head_dim)
+            ? __half2float(((const __half*)cache)[head_row_idx * (size_t)head_dim + (size_t)d])
+            : 0.0f;
+    }
+    size_t blk_idx = head_row_idx * (size_t)(head_dim >> 5) + (size_t)sb;
+    if (ty == KV_Q8_0) {
+        const block_q8_0* blk = ((const block_q8_0*)cache) + blk_idx;
+        return __half2float(blk->d) * (float)blk->qs[lane];
+    } else if (ty == KV_Q5_0) {
+        const block_q5_0* blk = ((const block_q5_0*)cache) + blk_idx;
+        uint8_t byte = blk->qs[lane & 15];
+        int lo4 = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
+        int bit4 = (blk->qh[lane >> 3] >> (lane & 7)) & 1;
+        int q = (lo4 | (bit4 << 4)) - 16;
+        return __half2float(blk->d) * (float)q;
+    } else if (ty == KV_Q4_0) {
+        const block_q4_0* blk = ((const block_q4_0*)cache) + blk_idx;
+        uint8_t byte = blk->qs[lane & 15];
+        int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
+        return __half2float(blk->d) * (float)(q - 8);
+    } else { // KV_Q4_1
+        const block_q4_1* blk = ((const block_q4_1*)cache) + blk_idx;
+        uint8_t byte = blk->qs[lane & 15];
+        int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
+        return fmaf(__half2float(blk->d), (float)q, __half2float(blk->m));
+    }
 }
 
 __device__ __forceinline__ int load_int32_unaligned(const void* p) {
