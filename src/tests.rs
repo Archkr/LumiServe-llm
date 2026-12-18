@@ -1082,7 +1082,7 @@ fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
 
         kernels.q4_hc_init(&cuda, d_emb.ptr, d_res.ptr, d as i32, hc as i32, b as i32, stream).unwrap();
         kernels.q4_hc_pre_norm_q8_1(&cuda, d_res.ptr, d_wn.ptr, d_xn.ptr, d_xnq.ptr, d as i32, hc as i32, eps, b as i32, stream).unwrap();
-        kernels.q4_hc_split_silu_q8_1(&cuda, d_loi.ptr, d_loq.ptr, d_inj.ptr, lr as i32, hc as i32, true, b as i32, stream).unwrap();
+        kernels.q4_hc_split_silu_q8_1(&cuda, d_loi.ptr, 0, d_loq.ptr, d_inj.ptr, lr as i32, hc as i32, true, b as i32, stream).unwrap();
         kernels.q4_hc_mix_q8_1(&cuda, d_xn.ptr, d_gate.ptr, d_mix.ptr, d_mixq.ptr, d as i32, hc as i32, b as i32, stream).unwrap();
         kernels.q4_hc_post_combine(&cuda, d_res.ptr, d_blk.ptr, d_inj.ptr, d as i32, hc as i32, b as i32, stream).unwrap();
         cuda.sync_stream(stream).unwrap();
@@ -2288,6 +2288,270 @@ fn test_server_json_streaming_and_chat_format() {
         formatted,
         "[SYSTEM_PROMPT]Sys1\n\nSys2[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]greet[/THINK]Hello!</s>[INST]Next[/INST]Sure,"
     );
+}
+
+#[test]
+fn test_vision_image_codecs_resize_and_openai_mm_parse() {
+    use crate::server::{JsonValue, parse_messages_mm};
+    use crate::vision::{
+        IMAGE_SENTINEL, RgbImage, decode_base64, decode_image_bytes, decode_png_pure,
+        resize_bicubic, smart_resize_dims,
+    };
+
+    // 1. Base64 decode (standard, whitespace, padding)
+    let dec = decode_base64("SGVsbG8s\nIHZpc2lvbiE=").expect("b64 decode failed");
+    assert_eq!(dec, b"Hello, vision!");
+
+    // 2. PPM (P6) decode
+    let mut ppm = b"P6\n2 2\n255\n".to_vec();
+    ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 64, 32]);
+    let img_ppm = decode_image_bytes(&ppm).expect("PPM decode failed");
+    assert_eq!((img_ppm.width, img_ppm.height), (2, 2));
+    assert_eq!(&img_ppm.data[..6], &[255, 0, 0, 0, 255, 0]);
+
+    // 3. BMP (24-bit bottom-up) decode
+    let mut bmp = vec![0u8; 54 + 8 * 2]; // 2x2x3 = 6 bytes/row -> padded to 8 bytes/row
+    bmp[0] = b'B'; bmp[1] = b'M';
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2; bmp[22] = 2;
+    bmp[26] = 1; bmp[28] = 24;
+    // Bottom row (y=1): (0,0,255) BGR -> red, (255,0,0) BGR -> blue
+    bmp[54..60].copy_from_slice(&[0, 0, 255, 255, 0, 0]);
+    // Top row (y=0): (0,255,0) BGR -> green, (10,20,30) BGR -> (30,20,10)
+    bmp[62..68].copy_from_slice(&[0, 255, 0, 10, 20, 30]);
+    let img_bmp = decode_image_bytes(&bmp).expect("BMP decode failed");
+    assert_eq!((img_bmp.width, img_bmp.height), (2, 2));
+    assert_eq!(&img_bmp.data[0..6], &[0, 255, 0, 30, 20, 10]);
+    assert_eq!(&img_bmp.data[6..12], &[255, 0, 0, 0, 0, 255]);
+
+    // 4. Real PNG decoding (both native GDI+ and pure-Rust PNG decoder on benchmarks/benchmark_comparison.png)
+    let png_path = std::path::Path::new("benchmarks/benchmark_comparison.png");
+    if png_path.exists() {
+        let raw = std::fs::read(png_path).expect("read benchmark png");
+        let img_auto = decode_image_bytes(&raw).expect("decode_image_bytes PNG failed");
+        let img_pure = decode_png_pure(&raw).expect("decode_png_pure PNG failed");
+        assert_eq!((img_auto.width, img_auto.height), (img_pure.width, img_pure.height));
+        assert!(img_pure.width > 100 && img_pure.height > 100);
+        // Verify pixel agreement between Windows GDI+ and pure-Rust PNG decoder
+        let max_diff = img_auto
+            .data
+            .iter()
+            .zip(img_pure.data.iter())
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "GDI+ vs pure-Rust PNG mismatch: max_diff={max_diff}");
+    }
+
+    // 5. Bicubic resize preserves constant color & matches target size
+    let flat = RgbImage { width: 64, height: 48, data: vec![42, 137, 211].repeat(64 * 48) };
+    let resized = resize_bicubic(&flat, 32, 32);
+    assert_eq!((resized.width, resized.height), (32, 32));
+    for px in resized.data.chunks_exact(3) {
+        assert!((px[0] as i32 - 42).abs() <= 1);
+        assert!((px[1] as i32 - 137).abs() <= 1);
+        assert!((px[2] as i32 - 211).abs() <= 1);
+    }
+
+    // 6. Smart resize divisibility & token cap
+    let (rw, rh) = smart_resize_dims(2900, 1440, 32, 4, 576);
+    assert_eq!(rw % 32, 0);
+    assert_eq!(rh % 32, 0);
+    assert!((rw / 32) * (rh / 32) <= 576);
+    assert!(rw > rh);
+
+    // 7. OpenAI / Anthropic / Ollama multimodal JSON parsing
+    let mm_json = r#"{
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "What is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}}
+            ]}
+        ]
+    }"#;
+    let parsed = JsonValue::parse(mm_json).expect("mm json parse");
+    let (msgs, imgs) = parse_messages_mm(&parsed).expect("parse_messages_mm");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(imgs.len(), 2);
+    assert_eq!(imgs[0], "data:image/png;base64,AAAA");
+    assert_eq!(imgs[1], "data:image/jpeg;base64,BBBB");
+    assert_eq!(msgs[0].content, format!("{IMAGE_SENTINEL}What is this?{IMAGE_SENTINEL}"));
+}
+
+#[test]
+fn test_cuda_vision_kernels_and_imrope() {
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+    let stream = cuda.compute_stream;
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+
+    // 1. Tiled BF16 GEMM with bias + residual add (non-multiple-of-64 dimensions!)
+    let (m, n, k) = (71usize, 83usize, 115usize);
+    let a: Vec<f32> = (0..m * k).map(|_| pseudo_rng(&mut seed) * 0.5).collect();
+    let w_f32: Vec<f32> = (0..n * k).map(|_| pseudo_rng(&mut seed) * 0.5).collect();
+    let w_bf16: Vec<u16> = w_f32.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+    let w_bf16_ref: Vec<f32> = w_bf16.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+    let bias: Vec<f32> = (0..n).map(|_| pseudo_rng(&mut seed) * 0.2).collect();
+    let c_init: Vec<f32> = (0..m * n).map(|_| pseudo_rng(&mut seed) * 0.3).collect();
+
+    let d_a = GpuBuf::from_f32(&cuda, &a).unwrap();
+    let d_w = GpuBuf::from_bytes(&cuda, unsafe {
+        std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)
+    }).unwrap();
+    let d_b = GpuBuf::from_f32(&cuda, &bias).unwrap();
+    let d_c = GpuBuf::from_f32(&cuda, &c_init).unwrap();
+
+    kernels.vision_gemm(&cuda, GgmlType::BF16, d_a.ptr, d_w.ptr, d_b.ptr, d_c.ptr, m as i32, n as i32, k as i32, true, stream).unwrap();
+    cuda.sync_stream(stream).unwrap();
+    let mut c_gpu = vec![0.0f32; m * n];
+    cuda.d2h(unsafe { std::slice::from_raw_parts_mut(c_gpu.as_mut_ptr() as *mut u8, c_gpu.len() * 4) }, d_c.ptr).unwrap();
+
+    let mut max_err = 0.0f32;
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = c_init[i * n + j] + bias[j];
+            for kk in 0..k {
+                acc += a[i * k + kk] * w_bf16_ref[j * k + kk];
+            }
+            max_err = max_err.max((c_gpu[i * n + j] - acc).abs());
+        }
+    }
+    eprintln!("  [Vision BF16 Tiled GEMM 71x83x115] max_abs_err={max_err:.2e}");
+    assert!(max_err < 1e-4, "Vision BF16 GEMM mismatch: {max_err}");
+
+    // 2. Vision LayerNorm + 2D Vision RoPE (Qwen3-VL HD=72) + Bidirectional Full Attention
+    let (vm, vh, vhd) = (24usize, 4usize, 72usize);
+    let vd = vh * vhd; // 288
+    let qkv_in: Vec<f32> = (0..vm * 3 * vd).map(|_| pseudo_rng(&mut seed) * 0.4).collect();
+    let mut pos_yx = Vec::with_capacity(vm * 2);
+    for i in 0..vm {
+        pos_yx.push((i / 6) as i32);
+        pos_yx.push((i % 6) as i32);
+    }
+
+    let d_qkv = GpuBuf::from_f32(&cuda, &qkv_in).unwrap();
+    let d_pos = GpuBuf::from_bytes(&cuda, unsafe {
+        std::slice::from_raw_parts(pos_yx.as_ptr() as *const u8, pos_yx.len() * 4)
+    }).unwrap();
+    let d_out = GpuBuf::alloc(&cuda, vm * vd * 4).unwrap();
+    let q_ptr = d_qkv.ptr;
+    let k_ptr = d_qkv.ptr + (vd * 4) as u64;
+    let v_ptr = d_qkv.ptr + (2 * vd * 4) as u64;
+    let scale = 1.0f32 / (vhd as f32).sqrt();
+    kernels.vision_rope_2d(&cuda, q_ptr, k_ptr, d_pos.ptr, vm as i32, vh as i32, vhd as i32, (3 * vd) as i32, 10_000.0, 0, stream).unwrap();
+    kernels.vision_attn_full(&cuda, q_ptr, k_ptr, v_ptr, d_out.ptr, vm as i32, vh as i32, vhd as i32, (3 * vd) as i32, scale, stream).unwrap();
+    cuda.sync_stream(stream).unwrap();
+    let mut attn_gpu = vec![0.0f32; vm * vd];
+    cuda.d2h(unsafe { std::slice::from_raw_parts_mut(attn_gpu.as_mut_ptr() as *mut u8, attn_gpu.len() * 4) }, d_out.ptr).unwrap();
+
+    // CPU reference for 2D RoPE + full attention
+    let mut qkv_ref = qkv_in.clone();
+    let half = vhd / 2;
+    let quarter = half / 2;
+    for mi in 0..vm {
+        let py = pos_yx[mi * 2] as f32;
+        let px = pos_yx[mi * 2 + 1] as f32;
+        for qk_off in [0usize, vd] {
+            for h in 0..vh {
+                let base = mi * 3 * vd + qk_off + h * vhd;
+                for j in 0..half {
+                    let fi = if j < quarter { j } else { j - quarter };
+                    let coord = if j < quarter { py } else { px };
+                    let inv_f = 1.0f32 / 10_000.0f32.powf((2 * fi) as f32 / half as f32);
+                    let ang = coord * inv_f;
+                    let (s, c) = ang.sin_cos();
+                    let x0 = qkv_ref[base + j];
+                    let x1 = qkv_ref[base + j + half];
+                    qkv_ref[base + j] = x0 * c - x1 * s;
+                    qkv_ref[base + j + half] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+    let mut max_attn_err = 0.0f32;
+    for mi in 0..vm {
+        for h in 0..vh {
+            let qb = mi * 3 * vd + h * vhd;
+            let mut scores = vec![0.0f32; vm];
+            let mut mx = f32::NEG_INFINITY;
+            for t in 0..vm {
+                let kb = t * 3 * vd + vd + h * vhd;
+                let mut dot = 0.0f32;
+                for d in 0..vhd { dot += qkv_ref[qb + d] * qkv_ref[kb + d]; }
+                scores[t] = dot * scale;
+                mx = mx.max(scores[t]);
+            }
+            let mut lsum = 0.0f32;
+            for s in &mut scores { *s = (*s - mx).exp(); lsum += *s; }
+            for d in 0..vhd {
+                let mut val = 0.0f32;
+                for t in 0..vm {
+                    let vb = t * 3 * vd + 2 * vd + h * vhd;
+                    val += (scores[t] / lsum) * qkv_ref[vb + d];
+                }
+                max_attn_err = max_attn_err.max((attn_gpu[mi * vd + h * vhd + d] - val).abs());
+            }
+        }
+    }
+    eprintln!("  [Vision 2D-RoPE(HD=72) + FullAttn M=24] max_abs_err={max_attn_err:.2e}");
+    assert!(max_attn_err < 1e-4, "Vision 2D-RoPE + FullAttn mismatch: {max_attn_err}");
+
+    // 3. Interleaved M-RoPE (`qk_norm_imrope_kv_update_f16`, sections=[11, 11, 10], rope_dim=64, HD=256)
+    let (nh, nkv, hd, rdim, b) = (4usize, 2usize, 256usize, 64usize, 3usize);
+    let q_in: Vec<f32> = (0..b * nh * hd).map(|_| pseudo_rng(&mut seed)).collect();
+    let k_in: Vec<f32> = (0..b * nkv * hd).map(|_| pseudo_rng(&mut seed)).collect();
+    let v_in: Vec<f32> = (0..b * nkv * hd).map(|_| pseudo_rng(&mut seed)).collect();
+    let qnw: Vec<f32> = (0..hd).map(|_| 0.8 + 0.4 * pseudo_rng(&mut seed)).collect();
+    let knw: Vec<f32> = (0..hd).map(|_| 0.8 + 0.4 * pseudo_rng(&mut seed)).collect();
+    let p3d: Vec<i32> = vec![10, 10, 10, 11, 12, 15, 11, 14, 19];
+
+    let d_q = GpuBuf::from_f32(&cuda, &q_in).unwrap();
+    let d_k = GpuBuf::from_f32(&cuda, &k_in).unwrap();
+    let d_v = GpuBuf::from_f32(&cuda, &v_in).unwrap();
+    let d_qnw = GpuBuf::from_f32(&cuda, &qnw).unwrap();
+    let d_knw = GpuBuf::from_f32(&cuda, &knw).unwrap();
+    let d_kc = GpuBuf::alloc(&cuda, 16 * nkv * hd * 2).unwrap();
+    let d_vc = GpuBuf::alloc(&cuda, 16 * nkv * hd * 2).unwrap();
+    let d_p3 = GpuBuf::from_bytes(&cuda, unsafe {
+        std::slice::from_raw_parts(p3d.as_ptr() as *const u8, p3d.len() * 4)
+    }).unwrap();
+
+    kernels.qk_norm_imrope_kv_update_f16(
+        &cuda, d_q.ptr, d_k.ptr, d_v.ptr, d_qnw.ptr, d_knw.ptr, d_kc.ptr, d_vc.ptr,
+        nh as i32, nkv as i32, hd as i32, rdim as i32, 1e-6, 0, 0, 16, b as i32,
+        10_000_000.0, d_p3.ptr, 0, 0, 11, 11, 10, 0, 0, stream,
+    ).unwrap();
+    cuda.sync_stream(stream).unwrap();
+    let mut q_gpu = vec![0.0f32; q_in.len()];
+    cuda.d2h(unsafe { std::slice::from_raw_parts_mut(q_gpu.as_mut_ptr() as *mut u8, q_gpu.len() * 4) }, d_q.ptr).unwrap();
+
+    let mut max_imr_err = 0.0f32;
+    for bi in 0..b {
+        for h in 0..nh {
+            let base = (bi * nh + h) * hd;
+            let ss: f32 = q_in[base..base + hd].iter().map(|x| x * x).sum();
+            let inv_rms = 1.0f32 / (ss / hd as f32 + 1e-6).sqrt();
+            let mut normed: Vec<f32> = (0..hd).map(|d| q_in[base + d] * inv_rms * qnw[d]).collect();
+            let half_r = rdim / 2;
+            for p in 0..half_r {
+                let axis = if p % 3 == 1 && p < 33 { 1 } else if p % 3 == 2 && p < 30 { 2 } else { 0 };
+                let pos_v = p3d[bi * 3 + axis] as f32;
+                let inv_f = 1.0f32 / 10_000_000.0f32.powf((2 * p) as f32 / rdim as f32);
+                let (s, c) = (pos_v * inv_f).sin_cos();
+                let x0 = normed[p];
+                let x1 = normed[p + half_r];
+                normed[p] = x0 * c - x1 * s;
+                normed[p + half_r] = x0 * s + x1 * c;
+            }
+            for d in 0..hd {
+                max_imr_err = max_imr_err.max((q_gpu[base + d] - normed[d]).abs());
+            }
+        }
+    }
+    eprintln!("  [Qwen4 QK-Norm + IMRoPE(11,11,10) HD=256] max_abs_err={max_imr_err:.2e}");
+    assert!(max_imr_err < 1e-4, "IMRoPE kernel mismatch: {max_imr_err}");
 }
 
 #[test]

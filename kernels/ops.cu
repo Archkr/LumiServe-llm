@@ -498,3 +498,117 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
         kv_warp_store(v_cache, v_type, head_row_idx, head_dim, d, v[v_src]);
     }
 }
+
+// ============================================================================
+// 12. FUSED QK-Norm + Interleaved M-RoPE (IMRoPE) + FP16 KV-Cache Update
+// Supports Qwen3-VL / Qwen4-VL multimodal 3D positions (T, H, W) during prefill
+// (`pos_3d_ptr != nullptr`, [B, 3] i32) AND 1D decode with `rope_delta` offset
+// (`d_rope_delta_ptr` for CUDA-Graph compatibility when prior images compressed RoPE pos!).
+// Grid: (n_q_heads + n_kv_heads, B, 1), Block: (head_dim, 1, 1)
+// ============================================================================
+extern "C" __global__ void qk_norm_imrope_kv_update_f16(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    void* __restrict__ k_cache,
+    void* __restrict__ v_cache,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int rope_dim,
+    float eps,
+    int start_pos,
+    const int* __restrict__ d_pos_ptr,
+    int max_seq,
+    float freq_base,
+    const int* __restrict__ pos_3d_ptr,       // optional [B, 3] (t, y, x)
+    int rope_delta,                           // 1D offset when pos_3d_ptr == nullptr
+    const int* __restrict__ d_rope_delta_ptr, // optional device ptr to rope_delta (CUDA Graph)
+    int sect0,
+    int sect1,
+    int sect2,
+    int k_type,
+    int v_type
+) {
+    int h_idx = blockIdx.x;
+    int b = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= head_dim) return;
+
+    bool is_q = (h_idx < n_q_heads);
+    int kh = is_q ? 0 : (h_idx - n_q_heads);
+    if (!is_q && kh >= n_kv_heads) return;
+
+    float* vec = is_q
+        ? (q + ((size_t)b * n_q_heads + h_idx) * head_dim)
+        : (k + ((size_t)b * n_kv_heads + kh) * head_dim);
+    const float* norm_w = is_q ? q_norm_w : k_norm_w;
+
+    __shared__ float s_v[256];
+    float val = vec[d];
+
+    if (norm_w != nullptr) {
+        float ss = warp_reduce_sum(val * val);
+        __shared__ float s_sum[8];
+        if ((d & 31) == 0) s_sum[d >> 5] = ss;
+        __syncthreads();
+        if (d == 0) {
+            float tot = 0.0f;
+            int nw = (head_dim + 31) >> 5;
+            for (int w = 0; w < nw; ++w) tot += s_sum[w];
+            s_sum[0] = rsqrtf(tot / (float)head_dim + eps);
+        }
+        __syncthreads();
+        val = val * s_sum[0] * norm_w[d];
+    }
+    s_v[d] = val;
+    __syncthreads();
+
+    int base_pos = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : start_pos;
+    int kv_pos = base_pos + b;
+    float out_val = val;
+
+    if (d < rope_dim) {
+        int half_r = rope_dim >> 1;
+        int pair_idx = (d < half_r) ? d : (d - half_r);
+        float inv_freq = 1.0f / powf(freq_base, (float)(2 * pair_idx) / (float)rope_dim);
+
+        int pos_val;
+        if (pos_3d_ptr != nullptr) {
+            int sect_dims = sect0 + sect1 + sect2;
+            int sector = (sect_dims > 0) ? (pair_idx % sect_dims) : pair_idx;
+            int axis = 0; // T
+            if ((sector % 3) == 1 && sector < 3 * sect1) {
+                axis = 1; // H (Y)
+            } else if ((sector % 3) == 2 && sector < 3 * sect2) {
+                axis = 2; // W (X)
+            }
+            pos_val = pos_3d_ptr[b * 3 + axis];
+        } else {
+            int rdelta = (d_rope_delta_ptr != nullptr) ? d_rope_delta_ptr[0] : rope_delta;
+            pos_val = kv_pos + rdelta;
+        }
+
+        float angle = (float)pos_val * inv_freq;
+        float c, s;
+        __sincosf(angle, &s, &c);
+        if (d < half_r) {
+            float x1 = s_v[d + half_r];
+            out_val = val * c - x1 * s;
+        } else {
+            float x0 = s_v[d - half_r];
+            out_val = x0 * s + val * c;
+        }
+    }
+
+    if (is_q) {
+        vec[d] = out_val;
+    } else if (kv_pos < max_seq) {
+        size_t v_src = ((size_t)b * n_kv_heads + kh) * head_dim + d;
+        size_t head_row_idx = (size_t)kv_pos * n_kv_heads + kh;
+        kv_warp_store(k_cache, k_type, head_row_idx, head_dim, d, out_val);
+        kv_warp_store(v_cache, v_type, head_row_idx, head_dim, d, v[v_src]);
+    }
+}

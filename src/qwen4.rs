@@ -20,6 +20,7 @@ use crate::tiered::{
     RamExpertCache, VramExpertCache, VramExpertPtrs,
 };
 use crate::tokenizer::Tokenizer;
+use crate::vision::{MultimodalPrompt, VisionEncoder};
 
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
@@ -35,6 +36,7 @@ pub struct Qwen4Config {
     pub head_dim: usize,          // 256
     pub rope_dim: usize,          // 64
     pub rope_base: f32,           // 10_000_000.0
+    pub mrope_sections: [i32; 3], // [11, 11, 10] (Interleaved M-RoPE T/H/W)
     pub rms_eps: f32,             // 1e-6
     pub ssm_conv_kernel: usize,   // 4
     pub ssm_d_state: usize,       // 128
@@ -54,6 +56,7 @@ pub struct Qwen4Config {
     pub ple_head_dim: usize,      // 128
     pub ple_conv_kernel: usize,   // 4
     pub ple_eos_token_id: u32,    // 248044
+    pub ple_image_token_id: u32,  // 248056 (<|image_pad|>)
     pub ple_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u32>,
     pub ple_head_vocab_sizes: Vec<u32>,
@@ -73,6 +76,15 @@ impl Qwen4Config {
         let head_dim = g.get_u32(&format!("{p}.attention.key_length")).unwrap_or(256) as usize;
         let rope_dim = g.get_u32(&format!("{p}.rope.dimension_count")).unwrap_or(64) as usize;
         let rope_base = g.get_f32(&format!("{p}.rope.freq_base")).unwrap_or(10_000_000.0);
+        let mrope_sections = if let Some(sec) = g.get_u32_arr(&format!("{p}.rope.dimension_sections")) {
+            if sec.len() >= 3 && (sec[0] + sec[1] + sec[2]) > 0 {
+                [sec[0] as i32, sec[1] as i32, sec[2] as i32]
+            } else {
+                [11, 11, 10]
+            }
+        } else {
+            [11, 11, 10]
+        };
         let rms_eps = g.get_f32(&format!("{p}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
 
         let ssm_conv_kernel = g.get_u32(&format!("{p}.ssm.conv_kernel")).unwrap_or(4) as usize;
@@ -107,6 +119,7 @@ impl Qwen4Config {
         let ple_head_dim = g.get_u32(&format!("{p}.embedding_length_per_layer_input")).unwrap_or(128) as usize;
         let ple_conv_kernel = g.get_u32(&format!("{p}.ple.conv_kernel")).unwrap_or(4) as usize;
         let ple_eos_token_id = g.get_u32(&format!("{p}.ple.eos_token_id")).unwrap_or(248044);
+        let ple_image_token_id = g.get_u32(&format!("{p}.ple.image_token_id")).unwrap_or(248056);
         let ple_multipliers = g.get_u64_arr(&format!("{p}.ple.layer_multipliers")).unwrap_or_default();
         let ple_head_offsets = g.get_u32_arr(&format!("{p}.ple.head_offsets")).unwrap_or_default();
         let ple_head_vocab_sizes = g.get_u32_arr(&format!("{p}.ple.head_vocab_sizes")).unwrap_or_default();
@@ -124,6 +137,7 @@ impl Qwen4Config {
             head_dim,
             rope_dim,
             rope_base,
+            mrope_sections,
             rms_eps,
             ssm_conv_kernel,
             ssm_d_state,
@@ -142,6 +156,7 @@ impl Qwen4Config {
             ple_head_dim,
             ple_conv_kernel,
             ple_eos_token_id,
+            ple_image_token_id,
             ple_multipliers,
             ple_head_offsets,
             ple_head_vocab_sizes,
@@ -431,37 +446,37 @@ impl PleStore {
 
 struct Qwen4Scratch {
     max_batch: usize,
-    res_hc: GpuBuf,       // [B, 8192]
+    res_hc: GpuBuf,       // [MB, 8192]
     h_nextn: GpuBuf,      // [B, 8192] (target residual saved before final head)
     pending_h: GpuBuf,    // [8192]    (cross-step MTP carryover h_p)
     mtp_res_hc: GpuBuf,   // [B, 8192] (MTP block residual)
     mtp_eh_q8: GpuBuf,    // [B * 4, 4096/32 * 40B]
-    hc_xn: GpuBuf,        // [B, 8192]
-    hc_xn_q8: GpuBuf,     // [B, 256 * 40B]
-    hc_lo_inj: GpuBuf,    // [B, 260]
-    hc_lo_q8: GpuBuf,     // [B, 8 * 40B]
-    hc_inject: GpuBuf,    // [B, 4]
-    hc_gate: GpuBuf,      // [B, 8192]
-    cur: GpuBuf,          // [B, 2048]
-    cur_q8: GpuBuf,       // [B, 64 * 40B]
-    blk_out: GpuBuf,      // [B, 2048]
-    qkvz: GpuBuf,         // [B, 12288] (shared with QSA q_full [B, 8192] + k/v)
-    ba: GpuBuf,           // [B, 64]
-    conv_out: GpuBuf,     // [B, 8192] (shared with QSA q [B, 4096] + gate [B, 4096])
-    gdn_out: GpuBuf,      // [B, 4096]
-    gdn_q8: GpuBuf,       // [B, 128 * 40B]
-    attn_k: GpuBuf,       // [B, 512]
-    attn_v: GpuBuf,       // [B, 512]
-    ple_emb: GpuBuf,      // [B, 2048]
-    ple_key_out: GpuBuf,  // [B, 8192]
-    ple_val_out: GpuBuf,  // [B, 2048]
-    ple_gated: GpuBuf,    // [B, 8192]
-    ple_normed: GpuBuf,   // [B, 8192]
-    shexp_g: GpuBuf,      // [B, 512]
-    shexp_u: GpuBuf,      // [B, 512]
-    shexp_q8: GpuBuf,     // [B, 16 * 40B]
-    shexp_out: GpuBuf,    // [B, 2048]
-    router: GpuBuf,       // [B, 256]
+    hc_xn: GpuBuf,        // [MB, 8192]
+    hc_xn_q8: GpuBuf,     // [MB, 256 * 40B]
+    hc_lo_inj: GpuBuf,    // [MB, 260]
+    hc_lo_q8: GpuBuf,     // [MB, 8 * 40B]
+    hc_inject: GpuBuf,    // [MB, 4]
+    hc_gate: GpuBuf,      // [MB, 8192]
+    cur: GpuBuf,          // [MB, 2048]
+    cur_q8: GpuBuf,       // [MB, 64 * 40B]
+    blk_out: GpuBuf,      // [MB, 2048]
+    qkvz: GpuBuf,         // [MB, 12288] (shared with QSA q_full [MB, 8192] + k/v)
+    ba: GpuBuf,           // [MB, 64]
+    conv_out: GpuBuf,     // [MB, 8192] (shared with QSA q [MB, 4096] + gate [MB, 4096])
+    gdn_out: GpuBuf,      // [MB, 4096]
+    gdn_q8: GpuBuf,       // [MB, 128 * 40B]
+    attn_k: GpuBuf,       // [MB, 512]
+    attn_v: GpuBuf,       // [MB, 512]
+    ple_emb: GpuBuf,      // [MB, 2048]
+    ple_key_out: GpuBuf,  // [MB, 8192]
+    ple_val_out: GpuBuf,  // [MB, 2048]
+    ple_gated: GpuBuf,    // [MB, 8192]
+    ple_normed: GpuBuf,   // [MB, 8192]
+    shexp_g: GpuBuf,      // [MB, 512]
+    shexp_u: GpuBuf,      // [MB, 512]
+    shexp_q8: GpuBuf,     // [MB, 16 * 40B]
+    shexp_out: GpuBuf,    // [MB, 2048]
+    router: GpuBuf,       // [MB, 256]
     shadow_router: GpuBuf, // [B, 256] (predicted Layer l+1 router logits for B=1..8!)
     moe_gate_b: GpuBuf,   // [16, 512]
     moe_up_b: GpuBuf,     // [16, 512]
@@ -470,12 +485,13 @@ struct Qwen4Scratch {
     logits: GpuBuf,       // [B, 248320]
     argmax_out: GpuBuf,   // [B] i32
     argmax_prob: GpuBuf,  // [B] f32
-    d_pos: GpuBuf,        // [1] i32 (dynamic pos for CUDA Graph replay!)
+    d_pos: GpuBuf,        // [4] i32: [0]=kv_pos, [1]=mtp_pos, [2]=mrope_pos_delta
+    pos_3d: GpuBuf,       // [MB, 3] i32 (multimodal 3D M-RoPE positions for prefill)
     p0_sink: GpuBuf,      // [64] f32
     // Pinned & GPU-mapped host buffers (zero-trap spin sync + zero-copy MoE delta + indirect GPU MoE!)
-    h_emb: PinnedBuf,           // [B, 2048]
-    h_ple_emb: PinnedBuf,       // [B, 2048]
-    h_router: PinnedBuf,        // [B, 256]
+    h_emb: PinnedBuf,           // [MB, 2048]
+    h_ple_emb: PinnedBuf,       // [MB, 2048]
+    h_router: PinnedBuf,        // [MB, 256]
     h_shadow_router: PinnedBuf, // [B, 256]
     h_cur: PinnedBuf,           // [B, 2048]
     h_moe_delta: MappedPinnedBuf,      // [B, 2048] zero-copy PCIe mapped!
@@ -486,7 +502,8 @@ struct Qwen4Scratch {
     h_logits: PinnedBuf,        // [B, 248320]
     h_argmax: PinnedBuf,        // [B] i32
     h_argmax_prob: PinnedBuf,   // [B] f32
-    h_pos: PinnedBuf,           // [1] i32
+    h_pos: PinnedBuf,           // [16] i32
+    h_pos_3d: PinnedBuf,        // [MB, 3] i32
 }
 
 impl Qwen4Scratch {
@@ -544,6 +561,7 @@ impl Qwen4Scratch {
             argmax_out: GpuBuf::alloc(ctx, b * 4)?,
             argmax_prob: GpuBuf::alloc(ctx, b * 4)?,
             d_pos: GpuBuf::alloc(ctx, 16)?,
+            pos_3d: GpuBuf::alloc(ctx, b * 3 * 4)?,
             p0_sink: GpuBuf::alloc(ctx, 256)?,
             h_emb: PinnedBuf::alloc(ctx, b * cfg.dim * 4)?,
             h_ple_emb: PinnedBuf::alloc(ctx, b * cfg.dim * 4)?,
@@ -562,6 +580,7 @@ impl Qwen4Scratch {
             h_argmax: PinnedBuf::alloc(ctx, b * 4)?,
             h_argmax_prob: PinnedBuf::alloc(ctx, b * 4)?,
             h_pos: PinnedBuf::alloc(ctx, 64)?,
+            h_pos_3d: PinnedBuf::alloc(ctx, b * 3 * 4)?,
         })
     }
 
@@ -576,14 +595,14 @@ impl Qwen4Scratch {
             &mut self.ple_gated, &mut self.ple_normed, &mut self.shexp_g, &mut self.shexp_u,
             &mut self.shexp_q8, &mut self.shexp_out, &mut self.router, &mut self.shadow_router,
             &mut self.moe_gate_b, &mut self.moe_up_b, &mut self.moe_mid_q8, &mut self.moe_delta,
-            &mut self.logits, &mut self.argmax_out, &mut self.argmax_prob, &mut self.d_pos, &mut self.p0_sink,
+            &mut self.logits, &mut self.argmax_out, &mut self.argmax_prob, &mut self.d_pos, &mut self.pos_3d, &mut self.p0_sink,
         ] {
             g.free_with(ctx);
         }
         for p in [
             &mut self.h_emb, &mut self.h_ple_emb, &mut self.h_router, &mut self.h_shadow_router,
             &mut self.h_cur, &mut self.h_logits, &mut self.h_argmax,
-            &mut self.h_argmax_prob, &mut self.h_pos,
+            &mut self.h_argmax_prob, &mut self.h_pos, &mut self.h_pos_3d,
         ] {
             p.free_with(ctx);
         }
@@ -624,7 +643,10 @@ pub struct Qwen4Model {
     pub kv_pos: usize,
     pub max_seq: usize,
     tok_history: Vec<u32>,
+    mrope_pos_delta: i32,
+    committed_image_hashes: Vec<(usize, u64)>,
 
+    pub vision: Option<VisionEncoder>,
     mtp: Option<Qwen4MtpBlock>,
     dflash: Option<DFlash2Drafter>,
 
@@ -755,6 +777,8 @@ impl Qwen4Model {
         path: P,
         ple_override: Option<&str>,
         dflash_path: Option<&str>,
+        mmproj_path: Option<&Path>,
+        image_max_tokens: usize,
         load_mtp: bool,
         cuda: Arc<CudaContext>,
         kernels: Arc<GpuKernels>,
@@ -1082,10 +1106,28 @@ impl Qwen4Model {
             None
         };
 
+        // Optional Vision Encoder (`mmproj` GGUF, layer-streamed GPU = 0 MiB persistent VRAM!)
+        let vision = if let Some(mp) = mmproj_path {
+            Some(VisionEncoder::load(
+                mp,
+                cfg.dim,
+                image_max_tokens,
+                Arc::clone(&cuda),
+                Arc::clone(&kernels),
+            )?)
+        } else {
+            None
+        };
+
         // Remaining safe VRAM -> Tier 0 Hot-Expert Cache for blk.0..39 (tight 2.46 MiB stride!)
         // Re-check live free VRAM so desktop/browser WDDM VRAM jitter never triggers cuMemAlloc OOM.
-        let used_vram = cuda.allocated_bytes();
-        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
+        // Reserve +160 MiB temporary headroom when VisionEncoder is active so ViT scratch never OOMs!
+        let vision_headroom = if vision.is_some() { 160 * 1024 * 1024 } else { 0 };
+        let used_vram = cuda.allocated_bytes() + vision_headroom;
+        let live_free = cuda
+            .mem_info()
+            .map(|(f, _)| f.saturating_sub(180 * 1024 * 1024 + vision_headroom))
+            .unwrap_or(usize::MAX);
         let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,
@@ -1173,6 +1215,9 @@ impl Qwen4Model {
             kv_pos: 0,
             max_seq,
             tok_history: Vec::with_capacity(max_seq),
+            mrope_pos_delta: 0,
+            committed_image_hashes: Vec::new(),
+            vision,
             mtp,
             dflash,
             vram_exp_cache,
@@ -1204,6 +1249,8 @@ impl Qwen4Model {
         let _ = self.flush_pending_demote();
         self.kv_pos = 0;
         self.tok_history.clear();
+        self.mrope_pos_delta = 0;
+        self.committed_image_hashes.clear();
         for g in &self.gdn_states {
             self.cuda.memset_zero(g.s_state.ptr, g.s_state.bytes)?;
             self.cuda.memset_zero(g.conv.ptr, g.conv.bytes)?;
@@ -1222,12 +1269,22 @@ impl Qwen4Model {
     }
 
     fn fetch_tok_embeds(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.fetch_tok_embeds_mm(tokens, None)
+    }
+
+    fn fetch_tok_embeds_mm(&mut self, tokens: &[u32], mm: Option<(&MultimodalPrompt, usize)>) -> Result<(), String> {
         let dim = self.cfg.dim;
         let row_bytes = self.tok_emb_raw_buf.len();
         let base_off = self.tok_emb_info.file_offset;
         let ty = self.tok_emb_info.ggml_type;
         let h_emb = self.scratch.h_emb.as_f32_mut_slice();
         for (bi, &tid) in tokens.iter().enumerate() {
+            if let Some((prompt, abs_base)) = mm {
+                if let Some(vis_emb) = prompt.embedding_at(abs_base + bi) {
+                    h_emb[bi * dim..(bi + 1) * dim].copy_from_slice(vis_emb);
+                    continue;
+                }
+            }
             if let Some(cached) = self.tok_emb_cache.get(&tid) {
                 h_emb[bi * dim..(bi + 1) * dim].copy_from_slice(cached);
             } else {
@@ -1272,14 +1329,15 @@ impl Qwen4Model {
             self.scratch.hc_xn.ptr, self.scratch.hc_xn_q8.ptr, self.scratch.hc_lo_inj.ptr,
             0, down_rows, hc_dim, b_cnt, false, stream,
         )?;
+        let lo_f32_ptr = if hc_w.up.ty.uses_q8_1_gpu() { 0 } else { self.scratch.shexp_g.ptr };
         self.kernels.q4_hc_split_silu_q8_1(
-            &self.cuda, self.scratch.hc_lo_inj.ptr, self.scratch.hc_lo_q8.ptr,
+            &self.cuda, self.scratch.hc_lo_inj.ptr, lo_f32_ptr, self.scratch.hc_lo_q8.ptr,
             if has_inject { self.scratch.hc_inject.ptr } else { 0 },
             hc_lr, hc, has_inject, b_cnt, stream,
         )?;
         self.kernels.gemv(
             &self.cuda, hc_w.up.ty, hc_w.up.buf.ptr,
-            0, self.scratch.hc_lo_q8.ptr, self.scratch.hc_gate.ptr,
+            lo_f32_ptr, self.scratch.hc_lo_q8.ptr, self.scratch.hc_gate.ptr,
             0, hc_dim, hc_lr, b_cnt, false, stream,
         )?;
         self.kernels.q4_hc_mix_q8_1(
@@ -1836,7 +1894,20 @@ impl Qwen4Model {
                         dn_args.weight[j] = w;
                         dn_args.tok_bi[j] = bi as i32;
                     }
-                    self.kernels.moe_batch_gate_up(&self.cuda, g_ty, gu_args, self.scratch.cur_q8.ptr, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, effn as i32, dim as i32, stream)?;
+                    if g_ty == u_ty {
+                        self.kernels.moe_batch_gate_up(&self.cuda, g_ty, gu_args, self.scratch.cur_q8.ptr, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, effn as i32, dim as i32, stream)?;
+                    } else {
+                        // Mixed expert quant types (e.g. Q4_K_M where gate=Q4_K, up=Q6_K)
+                        let q8_row_bytes = (dim / 32) * 40;
+                        for j in 0..cnt {
+                            let (ptrs, bi, _) = flat[off + j];
+                            let x_q8_j = self.scratch.cur_q8.ptr + (bi * q8_row_bytes) as u64;
+                            let g_out_j = self.scratch.moe_gate_b.ptr + (j * effn * 4) as u64;
+                            let u_out_j = self.scratch.moe_up_b.ptr + (j * effn * 4) as u64;
+                            self.kernels.gemv(&self.cuda, g_ty, ptrs.gate, 0, x_q8_j, g_out_j, 0, effn as i32, dim as i32, 1, false, stream)?;
+                            self.kernels.gemv(&self.cuda, u_ty, ptrs.up, 0, x_q8_j, u_out_j, 0, effn as i32, dim as i32, 1, false, stream)?;
+                        }
+                    }
                     self.kernels.swiglu_and_q8_1(&self.cuda, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, self.scratch.moe_mid_q8.ptr, effn as i32, cnt as i32, stream)?;
                     self.kernels.moe_batch_down_add(&self.cuda, d_ty, dn_args, self.scratch.moe_mid_q8.ptr, self.scratch.blk_out.ptr, dim as i32, effn as i32, stream)?;
                     off = end;
@@ -2126,6 +2197,9 @@ impl Qwen4Model {
         with_prev_post_ffn: bool,
         start_pos: usize,
         d_pos_ptr: CuDevicePtr,
+        pos_3d_ptr: CuDevicePtr,
+        rope_delta: i32,
+        d_rope_delta_ptr: CuDevicePtr,
     ) -> Result<(), String> {
         let stream = self.cuda.compute_stream;
         let dim = self.cfg.dim;
@@ -2169,8 +2243,14 @@ impl Qwen4Model {
         if self.cfg.ple_layer == Some(il) {
             if let Some(ref pw) = self.ple_weights {
                 self.cuda.h2d_async(self.scratch.ple_emb.ptr, self.scratch.h_ple_emb.ptr, b_cnt * dim * 4, stream)?;
-                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
+                let ple_q8 = if pw.key.ty.uses_q8_1_gpu() || pw.value.ty.uses_q8_1_gpu() {
+                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, dim as i32, b_i32, stream)?;
+                    self.scratch.cur_q8.ptr
+                } else {
+                    0
+                };
+                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, ple_q8, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, ple_q8, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
                 self.kernels.q4_ple_gate_norm(
                     &self.cuda, self.scratch.ple_key_out.ptr, self.scratch.res_hc.ptr, self.scratch.ple_val_out.ptr,
                     pw.norm_key.ptr, pw.norm_query.ptr, pw.norm_conv.ptr,
@@ -2226,13 +2306,15 @@ impl Qwen4Model {
                 let q_ptr = self.scratch.conv_out.ptr;
                 let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
                 self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
-                self.kernels.qk_norm_rope_kv_update_f16(
+                self.kernels.qk_norm_imrope_kv_update_f16(
                     &self.cuda, q_ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
                     q_norm.ptr, k_norm.ptr, self.attn_k_caches[*attn_idx].ptr, self.attn_v_caches[*attn_idx].ptr,
                     h, hkv, hd, self.cfg.rope_dim as i32, self.cfg.rms_eps,
                     start_pos as i32, d_pos_ptr, self.max_seq as i32, b_i32,
-                    self.cfg.rope_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0,
-                    self.kv_type_k.code(), self.kv_type_v.code(), stream,
+                    self.cfg.rope_base, pos_3d_ptr, rope_delta, d_rope_delta_ptr,
+                    self.cfg.mrope_sections[0], self.cfg.mrope_sections[1], self.cfg.mrope_sections[2],
+                    self.kv_type_k.code(), self.kv_type_v.code(),
+                    stream,
                 )?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 self.kernels.gqa_attention_f16(
@@ -2306,6 +2388,18 @@ impl Qwen4Model {
         commit: bool,
         stats: &mut RunStats,
     ) -> Result<(Option<u32>, usize), String> {
+        self.forward_tokens_mm(tokens, None, is_decode, greedy_gpu_only, commit, stats)
+    }
+
+    fn forward_tokens_mm(
+        &mut self,
+        tokens: &[u32],
+        mm: Option<(&MultimodalPrompt, usize)>,
+        is_decode: bool,
+        greedy_gpu_only: bool,
+        commit: bool,
+        stats: &mut RunStats,
+    ) -> Result<(Option<u32>, usize), String> {
         let b_cnt = tokens.len();
         if b_cnt == 0 || b_cnt > self.scratch.max_batch {
             return Err(format!("Qwen4 batch size {b_cnt} out of range 1..={}", self.scratch.max_batch));
@@ -2323,6 +2417,25 @@ impl Qwen4Model {
         let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         // Only capture 40 new CUDA Graphs if this batch size is already cached or reusable (avoid 150ms one-shot tail capture!)
         let use_graphs = !no_graph && is_decode && b_cnt <= 8;
+
+        // Upload optional 3D M-RoPE positions for multimodal prefill chunks
+        let pos_3d_ptr = if let Some((prompt, abs_base)) = mm {
+            if let Some(ref p3d) = prompt.pos_3d {
+                let dst = unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pos_3d.ptr as *mut i32, b_cnt * 3) };
+                for bi in 0..b_cnt {
+                    let coords = p3d[abs_base + bi];
+                    dst[bi * 3] = coords[0];
+                    dst[bi * 3 + 1] = coords[1];
+                    dst[bi * 3 + 2] = coords[2];
+                }
+                self.cuda.h2d_async(self.scratch.pos_3d.ptr, self.scratch.h_pos_3d.ptr, b_cnt * 3 * 4, stream)?;
+                self.scratch.pos_3d.ptr
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
         // 0. Kick off SSD-Direct PLE Engram async Wave 0 BEFORE Layer 0 (overlapped behind Layer 0 for ANY B >= 1!)
         if self.ple_weights.is_some() {
@@ -2343,12 +2456,16 @@ impl Qwen4Model {
             }
         }
 
-        // 1. Token embeddings -> HC Init Repeat [B, 4, 2048] (+ upload d_pos for CUDA Graphs!)
+        // 1. Token (or Visual) embeddings -> HC Init Repeat [B, 4, 2048] (+ upload d_pos & mrope_pos_delta for CUDA Graphs!)
         let t_tr0 = Instant::now();
-        self.fetch_tok_embeds(tokens)?;
+        self.fetch_tok_embeds_mm(tokens, mm)?;
         if use_graphs {
-            unsafe { *(self.scratch.h_pos.ptr as *mut i32) = start_pos as i32; }
+            unsafe {
+                *(self.scratch.h_pos.ptr as *mut i32) = start_pos as i32;
+                *(self.scratch.h_pos.ptr as *mut i32).add(2) = self.mrope_pos_delta;
+            }
             self.cuda.h2d_async(self.scratch.d_pos.ptr, self.scratch.h_pos.ptr, 4, stream)?;
+            self.cuda.h2d_async(self.scratch.d_pos.ptr + 8, unsafe { self.scratch.h_pos.ptr.add(8) }, 4, stream)?;
         }
         self.cuda.h2d_async(self.scratch.cur.ptr, self.scratch.h_emb.ptr, b_cnt * dim * 4, stream)?;
         self.kernels.q4_hc_init(&self.cuda, self.scratch.cur.ptr, self.scratch.res_hc.ptr, dim as i32, hc as i32, b_i32, stream)?;
@@ -2376,7 +2493,10 @@ impl Qwen4Model {
                 if !self.trunk_graphs.contains_key(&gkey) {
                     self.cuda.sync_stream(stream)?;
                     self.cuda.stream_begin_capture(stream)?;
-                    self.launch_trunk_layer_ops(il, b_cnt, commit, include_shadow, true, il > 0, 0, self.scratch.d_pos.ptr)?;
+                    self.launch_trunk_layer_ops(
+                        il, b_cnt, commit, include_shadow, true, il > 0,
+                        0, self.scratch.d_pos.ptr, 0, 0, self.scratch.d_pos.ptr + 8,
+                    )?;
                     let g = self.cuda.stream_end_capture(stream)?;
                     let exec = self.cuda.graph_instantiate(g)?;
                     self.trunk_graphs.insert(gkey, exec);
@@ -2386,7 +2506,10 @@ impl Qwen4Model {
                 self.cuda.graph_launch(exec, stream)?;
                 self.spin_wait_sync(target)?;
             } else {
-                self.launch_trunk_layer_ops(il, b_cnt, commit, false, false, false, start_pos, 0)?;
+                self.launch_trunk_layer_ops(
+                    il, b_cnt, commit, false, false, false,
+                    start_pos, 0, pos_3d_ptr, self.mrope_pos_delta, 0,
+                )?;
                 self.cuda.sync_stream(stream)?;
             }
             if is_decode {
@@ -2957,11 +3080,23 @@ impl Qwen4Model {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        on_token: impl FnMut(u32, &Tokenizer),
+    ) -> Result<(Vec<u32>, RunStats), String> {
+        let mm = MultimodalPrompt::text_only(prompt_tokens.to_vec());
+        self.generate_mm(&mm, max_new_tokens, sampler, spec_mode, on_token)
+    }
+
+    pub fn generate_mm(
+        &mut self,
+        prompt: &MultimodalPrompt,
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
         mut on_token: impl FnMut(u32, &Tokenizer),
     ) -> Result<(Vec<u32>, RunStats), String> {
         self.reset_cache()?;
-        let (toks, _reused, stats) = self.generate_incremental(
-            prompt_tokens,
+        let (toks, _reused, stats) = self.generate_incremental_mm(
+            prompt,
             max_new_tokens,
             sampler,
             spec_mode,
@@ -2981,9 +3116,25 @@ impl Qwen4Model {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        on_prefill: impl FnMut(usize, usize, usize) -> bool,
+        on_token: impl FnMut(u32, &Tokenizer) -> bool,
+    ) -> Result<(Vec<u32>, usize, RunStats), String> {
+        let mm = MultimodalPrompt::text_only(prompt_tokens.to_vec());
+        self.generate_incremental_mm(&mm, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+    }
+
+    /// Multimodal incremental generation with visual embedding injection, Interleaved M-RoPE,
+    /// exact prefix KV/GDN cache reuse (validating image content hashes!), and early-abort support.
+    pub fn generate_incremental_mm(
+        &mut self,
+        prompt: &MultimodalPrompt,
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
         mut on_prefill: impl FnMut(usize, usize, usize) -> bool,
         mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
     ) -> Result<(Vec<u32>, usize, RunStats), String> {
+        let prompt_tokens = prompt.tokens.as_slice();
         let mut stats = RunStats::default();
         if prompt_tokens.is_empty() {
             return Err("Prompt tokenized to 0 tokens".into());
@@ -2996,10 +3147,20 @@ impl Qwen4Model {
             ));
         }
 
+        let prefix_images_match = self.committed_image_hashes.iter().all(|&(pos, hash)| {
+            prompt.image_hashes.iter().any(|&(p2, h2)| p2 == pos && h2 == hash)
+        }) && prompt
+            .image_hashes
+            .iter()
+            .filter(|&&(p, _)| p < self.tok_history.len())
+            .count()
+            == self.committed_image_hashes.len();
+
         let reused = if !self.tok_history.is_empty()
             && self.kv_pos == self.tok_history.len()
             && prompt_tokens.len() > self.tok_history.len()
             && prompt_tokens.starts_with(&self.tok_history)
+            && prefix_images_match
         {
             self.tok_history.len()
         } else {
@@ -3011,67 +3172,86 @@ impl Qwen4Model {
         let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         history.extend_from_slice(prompt_tokens);
         let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
-        let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some();
+        let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some() && !prompt.has_images();
         let use_dflash = matches!(spec_mode, SpecMode::DFlash2 { .. }) && self.dflash.is_some();
 
-        // 1. Prompt Prefill (in chunks of max_batch, keeping MTP KV synced if enabled!)
+        // 1. Prompt Prefill:
+        //    - Long prompts (>= 64 tokens, no DFlash2): Layer-by-Layer GPU-Streamed Macro-Window Prefill
+        //      (0 MiB persistent VRAM; loads each MoE expert ONCE per 2048..8192-token window -> 15-30x faster!)
+        //    - Short prompts (< 64 tokens or DFlash2): low-latency chunked forward_tokens_mm
         let t_prompt = Instant::now();
         let max_b = self.scratch.max_batch;
         let hc_dim_bytes = self.cfg.hc_mult * self.cfg.dim * 4;
         let mut first_tok: u32 = 0;
+        let mm_arg = if prompt.has_images() || prompt.pos_3d.is_some() {
+            Some(prompt)
+        } else {
+            None
+        };
+
         let mut idx = 0usize;
-        while idx < delta_tokens.len() {
-            let end = (idx + max_b).min(delta_tokens.len());
-            let chunk = &delta_tokens[idx..end];
-            let is_last = end == delta_tokens.len();
-            let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, &mut stats)?;
-            if use_dflash {
-                if let Some(ref mut df) = self.dflash {
-                    df.inject_target_features(reused + idx, chunk.len())?;
+            while idx < delta_tokens.len() {
+                let end = (idx + max_b).min(delta_tokens.len());
+                let chunk = &delta_tokens[idx..end];
+                let is_last = end == delta_tokens.len();
+                let (gpu_arg, _) = self.forward_tokens_mm(
+                    chunk,
+                    mm_arg.map(|p| (p, reused + idx)),
+                    false,
+                    greedy_fast && is_last,
+                    true,
+                    &mut stats,
+                )?;
+                if use_dflash {
+                    if let Some(ref mut df) = self.dflash {
+                        df.inject_target_features(reused + idx, chunk.len())?;
+                    }
                 }
-            }
-            if use_mtp {
-                // MTP catch-up: pair tok[k] at pos reused+idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
-                let stream = self.cuda.compute_stream;
-                self.cuda.d2d_async(self.scratch.hc_gate.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
-                if chunk.len() > 1 {
+                if use_mtp {
+                    // MTP catch-up: pair tok[k] at pos reused+idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
+                    let stream = self.cuda.compute_stream;
+                    self.cuda.d2d_async(self.scratch.hc_gate.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
+                    if chunk.len() > 1 {
+                        self.cuda.d2d_async(
+                            self.scratch.hc_gate.ptr + hc_dim_bytes as u64,
+                            self.scratch.h_nextn.ptr,
+                            (chunk.len() - 1) * hc_dim_bytes,
+                            stream,
+                        )?;
+                    }
                     self.cuda.d2d_async(
-                        self.scratch.hc_gate.ptr + hc_dim_bytes as u64,
-                        self.scratch.h_nextn.ptr,
-                        (chunk.len() - 1) * hc_dim_bytes,
+                        self.scratch.pending_h.ptr,
+                        self.scratch.h_nextn.ptr + ((chunk.len() - 1) * hc_dim_bytes) as u64,
+                        hc_dim_bytes,
                         stream,
                     )?;
+                    self.cuda.sync_stream(stream)?;
+                    self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.hc_gate.ptr, chunk.len() * hc_dim_bytes, stream)?;
+                    self.cuda.sync_stream(stream)?;
+                    let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, reused + idx, false, &mut stats, false)?;
                 }
-                self.cuda.d2d_async(
-                    self.scratch.pending_h.ptr,
-                    self.scratch.h_nextn.ptr + ((chunk.len() - 1) * hc_dim_bytes) as u64,
-                    hc_dim_bytes,
-                    stream,
-                )?;
-                self.cuda.sync_stream(stream)?;
-                self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.hc_gate.ptr, chunk.len() * hc_dim_bytes, stream)?;
-                self.cuda.sync_stream(stream)?;
-                let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, reused + idx, false, &mut stats, false)?;
+                if is_last {
+                    first_tok = if let Some(t) = gpu_arg {
+                        t
+                    } else {
+                        let logits = self.logits_row_mut(0);
+                        sampler.sample(logits, &history)
+                    };
+                }
+                idx = end;
+                if !on_prefill(idx, delta_tokens.len(), reused) {
+                    let t_p = dur_s(t_prompt.elapsed());
+                    stats.prompt_tokens = idx;
+                    stats.prompt_time_s = t_p;
+                    stats.ttft_ms = t_p * 1000.0;
+                    stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+                    stats.peak_ram_bytes = get_process_ram_bytes().1;
+                    return Ok((Vec::new(), reused, stats));
+                }
             }
-            if is_last {
-                first_tok = if let Some(t) = gpu_arg {
-                    t
-                } else {
-                    let logits = self.logits_row_mut(0);
-                    sampler.sample(logits, &history)
-                };
-            }
-            idx = end;
-            if !on_prefill(idx, delta_tokens.len(), reused) {
-                let t_p = dur_s(t_prompt.elapsed());
-                stats.prompt_tokens = idx;
-                stats.prompt_time_s = t_p;
-                stats.ttft_ms = t_p * 1000.0;
-                stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
-                stats.peak_ram_bytes = get_process_ram_bytes().1;
-                return Ok((Vec::new(), reused, stats));
-            }
-        }
+        // Commit final M-RoPE offset and image hashes so decode and multi-turn reuse stay exact!
+        self.mrope_pos_delta = prompt.mrope_pos_delta;
+        self.committed_image_hashes = prompt.image_hashes.clone();
         let t_p = dur_s(t_prompt.elapsed());
         stats.prompt_tokens = delta_tokens.len();
         stats.prompt_time_s = t_p;

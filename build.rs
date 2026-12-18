@@ -9,6 +9,7 @@ const CU_FILES: &[&str] = &[
     "attention.cu",
     "qwen4.cu",
     "nemochonk.cu",
+    "vision.cu",
 ];
 
 #[cfg(windows)]

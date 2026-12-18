@@ -8,6 +8,7 @@ const PTX_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ops.ptx"));
 const PTX_ATTENTION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.ptx"));
 const PTX_QWEN4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.ptx"));
 const PTX_NEMOCHONK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemochonk.ptx"));
+const PTX_VISION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision.ptx"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +67,7 @@ pub struct GpuKernels {
     _mod_attn: CuModule,
     _mod_qwen4: CuModule,
     _mod_nemochonk: CuModule,
+    _mod_vision: CuModule,
 
     pub fn_quantize_q8_1: CuFunction,
     pub fn_rms_norm_q8_1: CuFunction,
@@ -141,6 +143,7 @@ pub struct GpuKernels {
     pub fn_signal_host_flag: CuFunction,
     pub fn_vec_add_if_flag: CuFunction,
     pub fn_qk_norm_rope_kv_update_f16: CuFunction,
+    pub fn_qk_norm_imrope_kv_update_f16: CuFunction,
 
     pub fn_kv_update_f16: CuFunction,
     pub fn_gqa_attn_f16: CuFunction,
@@ -180,6 +183,14 @@ pub struct GpuKernels {
     pub fn_nc_mtp_eh_concat: CuFunction,
     pub fn_nc_exp_gemm_up_mxfp4: CuFunction,
     pub fn_nc_exp_gemm_down_mxfp4: CuFunction,
+
+    pub fn_vis_gemm_f32: CuFunction,
+    pub fn_vis_gemm_f16: CuFunction,
+    pub fn_vis_gemm_bf16: CuFunction,
+    pub fn_vis_layer_norm: CuFunction,
+    pub fn_vis_rope_2d: CuFunction,
+    pub fn_vis_attn_full: CuFunction,
+    pub fn_vis_gelu: CuFunction,
 }
 
 unsafe impl Send for GpuKernels {}
@@ -199,6 +210,7 @@ impl GpuKernels {
         let mod_attn = ctx.load_ptx(&with_nul(PTX_ATTENTION))?;
         let mod_qwen4 = ctx.load_ptx(&with_nul(PTX_QWEN4))?;
         let mod_nemochonk = ctx.load_ptx(&with_nul(PTX_NEMOCHONK))?;
+        let mod_vision = ctx.load_ptx(&with_nul(PTX_VISION))?;
 
         Ok(Self {
             fn_quantize_q8_1: ctx.get_fn(mod_gemv, "quantize_f32_to_q8_1")?,
@@ -275,6 +287,7 @@ impl GpuKernels {
             fn_signal_host_flag: ctx.get_fn(mod_ops, "signal_host_flag")?,
             fn_vec_add_if_flag: ctx.get_fn(mod_ops, "vec_add_if_flag")?,
             fn_qk_norm_rope_kv_update_f16: ctx.get_fn(mod_ops, "qk_norm_rope_kv_update_f16")?,
+            fn_qk_norm_imrope_kv_update_f16: ctx.get_fn(mod_ops, "qk_norm_imrope_kv_update_f16")?,
 
             fn_kv_update_f16: ctx.get_fn(mod_attn, "kv_cache_update_f16")?,
             fn_gqa_attn_f16: ctx.get_fn(mod_attn, "gqa_attention_f16")?,
@@ -315,11 +328,20 @@ impl GpuKernels {
             fn_nc_exp_gemm_up_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_expert_gemm_up_act_mxfp4")?,
             fn_nc_exp_gemm_down_mxfp4: ctx.get_fn(mod_nemochonk, "nemochonk_expert_gemm_down_scatter_mxfp4")?,
 
+            fn_vis_gemm_f32: ctx.get_fn(mod_vision, "vision_gemm_f32")?,
+            fn_vis_gemm_f16: ctx.get_fn(mod_vision, "vision_gemm_f16")?,
+            fn_vis_gemm_bf16: ctx.get_fn(mod_vision, "vision_gemm_bf16")?,
+            fn_vis_layer_norm: ctx.get_fn(mod_vision, "vision_layer_norm")?,
+            fn_vis_rope_2d: ctx.get_fn(mod_vision, "vision_rope_2d")?,
+            fn_vis_attn_full: ctx.get_fn(mod_vision, "vision_attn_full")?,
+            fn_vis_gelu: ctx.get_fn(mod_vision, "vision_gelu_inplace")?,
+
             _mod_gemv: mod_gemv,
             _mod_ops: mod_ops,
             _mod_attn: mod_attn,
             _mod_qwen4: mod_qwen4,
             _mod_nemochonk: mod_nemochonk,
+            _mod_vision: mod_vision,
         })
     }
 
@@ -1601,14 +1623,15 @@ impl GpuKernels {
 
     #[allow(clippy::too_many_arguments)]
     pub fn q4_hc_split_silu_q8_1(
-        &self, ctx: &CudaContext, lo_inject: CuDevicePtr, lo_q8: CuDevicePtr, inject_out: CuDevicePtr,
+        &self, ctx: &CudaContext, lo_inject: CuDevicePtr, lo_f32: CuDevicePtr, lo_q8: CuDevicePtr, inject_out: CuDevicePtr,
         hc_lr: i32, hc: i32, has_inject: bool, batch: i32, stream: CuStream,
     ) -> Result<(), String> {
-        let mut a0 = lo_inject; let mut a1 = lo_q8; let mut a2 = inject_out;
-        let mut a3 = hc_lr; let mut a4 = hc; let mut a5: i32 = if has_inject { 1 } else { 0 };
-        let mut args: [*mut c_void; 6] = [
+        let mut a0 = lo_inject; let mut a1 = lo_f32; let mut a2 = lo_q8; let mut a3 = inject_out;
+        let mut a4 = hc_lr; let mut a5 = hc; let mut a6: i32 = if has_inject { 1 } else { 0 };
+        let mut args: [*mut c_void; 7] = [
             &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
             &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_q4_hc_split_silu, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
     }
@@ -2130,5 +2153,217 @@ impl GpuKernels {
             &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_nc_exp_gemm_down_mxfp4, (((n + 63) / 64) as u32, ((m + 31) / 32) as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_imrope_kv_update_f16(
+        &self,
+        ctx: &CudaContext,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        n_q_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        eps: f32,
+        start_pos: i32,
+        d_pos_ptr: CuDevicePtr,
+        max_seq: i32,
+        batch: i32,
+        freq_base: f32,
+        pos_3d_ptr: CuDevicePtr,
+        rope_delta: i32,
+        d_rope_delta_ptr: CuDevicePtr,
+        sect0: i32,
+        sect1: i32,
+        sect2: i32,
+        k_type: i32,
+        v_type: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q; let mut a1 = k; let mut a2 = v;
+        let mut a3 = q_norm_w; let mut a4 = k_norm_w;
+        let mut a5 = k_cache; let mut a6 = v_cache;
+        let mut a7 = n_q_heads; let mut a8 = n_kv_heads;
+        let mut a9 = head_dim; let mut a10 = rope_dim; let mut a11 = eps;
+        let mut a12 = start_pos; let mut a13 = d_pos_ptr; let mut a14 = max_seq;
+        let mut a15 = freq_base; let mut a16 = pos_3d_ptr; let mut a17 = rope_delta;
+        let mut a18 = d_rope_delta_ptr; let mut a19 = sect0; let mut a20 = sect1; let mut a21 = sect2;
+        let mut a22 = k_type; let mut a23 = v_type;
+        let mut args: [*mut c_void; 24] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void, &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void,
+            &mut a14 as *mut _ as *mut c_void, &mut a15 as *mut _ as *mut c_void,
+            &mut a16 as *mut _ as *mut c_void, &mut a17 as *mut _ as *mut c_void,
+            &mut a18 as *mut _ as *mut c_void, &mut a19 as *mut _ as *mut c_void,
+            &mut a20 as *mut _ as *mut c_void, &mut a21 as *mut _ as *mut c_void,
+            &mut a22 as *mut _ as *mut c_void, &mut a23 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            self.fn_qk_norm_imrope_kv_update_f16,
+            ((n_q_heads + n_kv_heads) as u32, batch as u32, 1),
+            (head_dim as u32, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_gemm(
+        &self,
+        ctx: &CudaContext,
+        w_ty: GgmlType,
+        a: CuDevicePtr,
+        w: CuDevicePtr,
+        bias: CuDevicePtr,
+        c: CuDevicePtr,
+        m: i32,
+        n: i32,
+        k: i32,
+        add_res: bool,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let func = match w_ty {
+            GgmlType::F32 => self.fn_vis_gemm_f32,
+            GgmlType::F16 => self.fn_vis_gemm_f16,
+            GgmlType::BF16 => self.fn_vis_gemm_bf16,
+            other => return Err(format!("Unsupported vision GEMM weight type: {:?}", other)),
+        };
+        let mut a0 = a; let mut a1 = w; let mut a2 = bias; let mut a3 = c;
+        let mut a4 = m; let mut a5 = n; let mut a6 = k; let mut a7 = if add_res { 1i32 } else { 0i32 };
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            func,
+            (((n + 63) / 64) as u32, ((m + 63) / 64) as u32, 1),
+            (16, 16, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_layer_norm(
+        &self,
+        ctx: &CudaContext,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        b: CuDevicePtr,
+        out: CuDevicePtr,
+        m: i32,
+        dim: i32,
+        eps: f32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = x; let mut a1 = w; let mut a2 = b; let mut a3 = out;
+        let mut a4 = dim; let mut a5 = eps;
+        let mut args: [*mut c_void; 6] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_vis_layer_norm, (m as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_rope_2d(
+        &self,
+        ctx: &CudaContext,
+        q_base: CuDevicePtr,
+        k_base: CuDevicePtr,
+        pos_yx: CuDevicePtr,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        stride: i32,
+        freq_base: f32,
+        mode: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q_base; let mut a1 = k_base; let mut a2 = pos_yx;
+        let mut a3 = n_heads; let mut a4 = head_dim; let mut a5 = stride;
+        let mut a6 = freq_base; let mut a7 = mode;
+        let mut args: [*mut c_void; 8] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            self.fn_vis_rope_2d,
+            ((2 * n_heads) as u32, m as u32, 1),
+            ((head_dim / 2) as u32, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_attn_full(
+        &self,
+        ctx: &CudaContext,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        out: CuDevicePtr,
+        m: i32,
+        n_heads: i32,
+        head_dim: i32,
+        qkv_stride: i32,
+        scale: f32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q; let mut a1 = k; let mut a2 = v; let mut a3 = out;
+        let mut a4 = m; let mut a5 = n_heads; let mut a6 = head_dim;
+        let mut a7 = qkv_stride; let mut a8 = scale;
+        let mut args: [*mut c_void; 9] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            self.fn_vis_attn_full,
+            (m as u32, n_heads as u32, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    pub fn vision_gelu_inplace(
+        &self,
+        ctx: &CudaContext,
+        x: CuDevicePtr,
+        n: i32,
+        tanh_approx: bool,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = x; let mut a1 = n; let mut a2 = if tanh_approx { 1i32 } else { 0i32 };
+        let mut args: [*mut c_void; 3] = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_vis_gelu, (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
     }
 }

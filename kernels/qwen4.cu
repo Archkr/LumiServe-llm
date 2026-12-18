@@ -103,6 +103,7 @@ extern "C" __global__ void qwen4_hc_pre_norm_q8_1(
 // ============================================================================
 extern "C" __global__ void qwen4_hc_split_silu_q8_1(
     const float* __restrict__ lo_inject,
+    float* __restrict__ lo_f32,
     block_q8_1* __restrict__ lo_q8,
     float* __restrict__ inject_out,
     int hc_lr,
@@ -123,12 +124,16 @@ extern "C" __global__ void qwen4_hc_split_silu_q8_1(
         inject_out[(size_t)b * HC + tid] = src[hc_lr + tid] * inv_hc;
     }
 
+    float* dst_f = lo_f32 ? (lo_f32 + (size_t)b * hc_lr) : nullptr;
     block_q8_1* dst_q = lo_q8 + (size_t)b * (hc_lr >> 5);
     int n_blocks = hc_lr >> 5;
     for (int blk = warp; blk < n_blocks; blk += nwarps) {
         int i = (blk << 5) + lane;
         float v = src[i] * inv_hc;
         float silu = v / (1.0f + expf(-v));
+        if (dst_f != nullptr) {
+            dst_f[i] = silu;
+        }
         warp_store_q8_1(silu, dst_q + blk, lane);
     }
 }
@@ -1005,5 +1010,3 @@ extern "C" __global__ void dflash2_topk16_f32(
         }
     }
 }
-
-

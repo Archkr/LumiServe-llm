@@ -19,6 +19,7 @@ use crate::tiered::{
     ShardDirectReadRaw, VramExpertCache, VramExpertPtrs,
 };
 use crate::tokenizer::Tokenizer;
+use crate::vision::{MultimodalPrompt, VisionEncoder};
 
 #[derive(Debug, Clone)]
 pub struct NemoChonkConfig {
@@ -698,7 +699,9 @@ pub struct NemoChonkModel {
     pub kv_pos: usize,
     pub max_seq: usize,
     tok_history: Vec<u32>,
+    committed_image_hashes: Vec<(usize, u64)>,
 
+    pub vision: Option<VisionEncoder>,
     mtp: Option<NemoMtpBlock>,
 
     vram_exp_cache: VramExpertCache,
@@ -805,6 +808,8 @@ fn build_nemo_expert_locs(
 impl NemoChonkModel {
     pub fn load<P: AsRef<Path>>(
         path: P,
+        mmproj_path: Option<&Path>,
+        image_max_tokens: usize,
         load_mtp: bool,
         cuda: Arc<CudaContext>,
         kernels: Arc<GpuKernels>,
@@ -1201,9 +1206,26 @@ impl NemoChonkModel {
             None
         };
 
+        // Optional Vision Encoder (`mmproj` GGUF, layer-streamed GPU = 0 MiB persistent VRAM!)
+        let vision = if let Some(mp) = mmproj_path {
+            Some(VisionEncoder::load(
+                mp,
+                cfg.dim,
+                image_max_tokens,
+                Arc::clone(&cuda),
+                Arc::clone(&kernels),
+            )?)
+        } else {
+            None
+        };
+
         // Remaining safe VRAM -> Tier 0 Hot-Expert Cache (`gate_bytes = 0` -> tight 2-matrix slab!)
-        let used_vram = cuda.allocated_bytes();
-        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
+        let vision_headroom = if vision.is_some() { 160 * 1024 * 1024 } else { 0 };
+        let used_vram = cuda.allocated_bytes() + vision_headroom;
+        let live_free = cuda
+            .mem_info()
+            .map(|(f, _)| f.saturating_sub(180 * 1024 * 1024 + vision_headroom))
+            .unwrap_or(usize::MAX);
         let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,
@@ -1289,6 +1311,8 @@ impl NemoChonkModel {
             kv_pos: 0,
             max_seq,
             tok_history: Vec::with_capacity(max_seq),
+            committed_image_hashes: Vec::new(),
+            vision,
             mtp,
             vram_exp_cache,
             ram_exp_cache,
@@ -1309,6 +1333,7 @@ impl NemoChonkModel {
         let _ = self.flush_pending_demote();
         self.kv_pos = 0;
         self.tok_history.clear();
+        self.committed_image_hashes.clear();
         for g in &self.gdp_states {
             self.cuda.memset_zero(g.s_state.ptr, g.s_state.bytes)?;
             self.cuda.memset_zero(g.conv.ptr, g.conv.bytes)?;
@@ -1321,6 +1346,10 @@ impl NemoChonkModel {
     }
 
     fn fetch_tok_embeds(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.fetch_tok_embeds_mm(tokens, None)
+    }
+
+    fn fetch_tok_embeds_mm(&mut self, tokens: &[u32], mm: Option<(&MultimodalPrompt, usize)>) -> Result<(), String> {
         let dim = self.cfg.dim;
         let row_bytes = self.tok_emb_raw_buf.len();
         let shard_idx = self.tok_emb_info.shard_idx;
@@ -1328,6 +1357,12 @@ impl NemoChonkModel {
         let ty = self.tok_emb_info.ggml_type;
         let h_emb = self.scratch.h_emb.as_f32_mut_slice();
         for (bi, &tid) in tokens.iter().enumerate() {
+            if let Some((prompt, abs_base)) = mm {
+                if let Some(vis_emb) = prompt.embedding_at(abs_base + bi) {
+                    h_emb[bi * dim..(bi + 1) * dim].copy_from_slice(vis_emb);
+                    continue;
+                }
+            }
             if let Some(cached) = self.tok_emb_cache.get(&tid) {
                 h_emb[bi * dim..(bi + 1) * dim].copy_from_slice(cached);
             } else {
@@ -2232,6 +2267,20 @@ impl NemoChonkModel {
         compute_logits: bool,
         stats: &mut RunStats,
     ) -> Result<(Option<u32>, usize), String> {
+        self.forward_tokens_mm(tokens, None, is_decode, greedy_gpu_only, commit, compute_logits, stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_tokens_mm(
+        &mut self,
+        tokens: &[u32],
+        mm: Option<(&MultimodalPrompt, usize)>,
+        is_decode: bool,
+        greedy_gpu_only: bool,
+        commit: bool,
+        compute_logits: bool,
+        stats: &mut RunStats,
+    ) -> Result<(Option<u32>, usize), String> {
         let b_cnt = tokens.len();
         if b_cnt == 0 || b_cnt > self.scratch.max_batch {
             return Err(format!("NemoChonk batch size {b_cnt} out of range 1..={}", self.scratch.max_batch));
@@ -2250,9 +2299,9 @@ impl NemoChonkModel {
         let hc = self.cfg.hc_mult;
         let b_i32 = b_cnt as i32;
 
-        // 1. Token embeddings -> repeat into 3 wide residual streams [B, 3, dim]
+        // 1. Token (or Visual) embeddings -> repeat into 3 wide residual streams [B, 3, dim]
         let t_tr0 = Instant::now();
-        self.fetch_tok_embeds(tokens)?;
+        self.fetch_tok_embeds_mm(tokens, mm)?;
         self.cuda.h2d_async(self.scratch.cur.ptr, self.scratch.h_emb.ptr, b_cnt * dim * 4, stream)?;
         self.kernels.q4_hc_init(&self.cuda, self.scratch.cur.ptr, self.scratch.streams.ptr, dim as i32, hc as i32, b_i32, stream)?;
         if is_decode {
@@ -2578,6 +2627,7 @@ impl NemoChonkModel {
     fn forward_long_prefill<P>(
         &mut self,
         tokens: &[u32],
+        mm: Option<(&MultimodalPrompt, usize)>,
         win_base: usize,
         total_delta: usize,
         reused: usize,
@@ -2591,7 +2641,7 @@ impl NemoChonkModel {
     {
         let ll = self.ll_scratch.take().ok_or_else(|| "LongPrefillScratch not allocated".to_string())?;
         let res = self.forward_long_prefill_inner(
-            &ll, tokens, win_base, total_delta, reused, greedy_gpu_only, compute_logits, use_mtp, on_prefill,
+            &ll, tokens, mm, win_base, total_delta, reused, greedy_gpu_only, compute_logits, use_mtp, on_prefill,
         );
         self.ll_scratch = Some(ll);
         res
@@ -2602,6 +2652,7 @@ impl NemoChonkModel {
         &mut self,
         ll: &LongPrefillScratch,
         tokens: &[u32],
+        mm: Option<(&MultimodalPrompt, usize)>,
         win_base: usize,
         total_delta: usize,
         reused: usize,
@@ -2631,12 +2682,12 @@ impl NemoChonkModel {
         let top_k = self.cfg.n_experts_used;
         let mb = self.scratch.max_batch;
 
-        // 1. Initialize wide residual streams [win_len, HC=3, D=3072] on host from token embeddings
+        // 1. Initialize wide residual streams [win_len, HC=3, D=3072] on host from token/visual embeddings
         let mut streams_host: Vec<f32> = vec![0.0f32; win_len * stride_s];
         let mut off = 0usize;
         while off < win_len {
             let b = (win_len - off).min(mb);
-            self.fetch_tok_embeds(&tokens[off..off + b])?;
+            self.fetch_tok_embeds_mm(&tokens[off..off + b], mm.map(|(p, base)| (p, base + off)))?;
             let h_emb = self.scratch.h_emb.as_f32_slice();
             for bi in 0..b {
                 let src = &h_emb[bi * dim..(bi + 1) * dim];
@@ -3527,14 +3578,29 @@ impl NemoChonkModel {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        on_token: F,
+    ) -> Result<(Vec<u32>, RunStats), String>
+    where
+        F: FnMut(u32, &Tokenizer),
+    {
+        let mm = MultimodalPrompt::text_only(prompt_tokens.to_vec());
+        self.generate_mm(&mm, max_new_tokens, sampler, spec_mode, on_token)
+    }
+
+    pub fn generate_mm<F>(
+        &mut self,
+        prompt: &MultimodalPrompt,
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
         mut on_token: F,
     ) -> Result<(Vec<u32>, RunStats), String>
     where
         F: FnMut(u32, &Tokenizer),
     {
         self.reset_cache()?;
-        let (toks, _reused, stats) = self.generate_incremental(
-            prompt_tokens,
+        let (toks, _reused, stats) = self.generate_incremental_mm(
+            prompt,
             max_new_tokens,
             sampler,
             spec_mode,
@@ -3548,18 +3614,27 @@ impl NemoChonkModel {
     }
 
     /// Incremental generation with exact prefix KV/GDP cache reuse and early-abort support.
-    ///
-    /// - Reuses cached KV/DSA/GDP states whenever `prompt_tokens` strictly extends `self.tok_history`
-    ///   (evaluates only the newly appended suffix tokens!). Otherwise resets caches cleanly while
-    ///   keeping Tier 0/1 hot-expert caches warm.
-    /// - Calls `on_prefill(eval_done, eval_total, reused)` after each prefill chunk; returning
-    ///   `false` aborts prefill immediately (preserving already-committed prefix tokens!).
-    /// - Stops decode immediately when `on_token(tok, &self.tokenizer)` returns `false` (e.g.,
-    ///   stop-string match or HTTP client disconnect).
-    /// - Returns `(generated_tokens, reused_prefix_tokens, stats)`.
     pub fn generate_incremental<P, F>(
         &mut self,
         prompt_tokens: &[u32],
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
+        on_prefill: P,
+        on_token: F,
+    ) -> Result<(Vec<u32>, usize, RunStats), String>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(u32, &Tokenizer) -> bool,
+    {
+        let mm = MultimodalPrompt::text_only(prompt_tokens.to_vec());
+        self.generate_incremental_mm(&mm, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+    }
+
+    /// Multimodal incremental generation with visual embedding injection and exact prefix cache reuse.
+    pub fn generate_incremental_mm<P, F>(
+        &mut self,
+        prompt: &MultimodalPrompt,
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
@@ -3570,6 +3645,7 @@ impl NemoChonkModel {
         P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(u32, &Tokenizer) -> bool,
     {
+        let prompt_tokens = prompt.tokens.as_slice();
         if prompt_tokens.is_empty() {
             return Err("Empty prompt".into());
         }
@@ -3581,10 +3657,20 @@ impl NemoChonkModel {
             ));
         }
 
+        let prefix_images_match = self.committed_image_hashes.iter().all(|&(pos, hash)| {
+            prompt.image_hashes.iter().any(|&(p2, h2)| p2 == pos && h2 == hash)
+        }) && prompt
+            .image_hashes
+            .iter()
+            .filter(|&&(p, _)| p < self.tok_history.len())
+            .count()
+            == self.committed_image_hashes.len();
+
         let reused = if !self.tok_history.is_empty()
             && self.kv_pos == self.tok_history.len()
             && prompt_tokens.len() > self.tok_history.len()
             && prompt_tokens.starts_with(&self.tok_history)
+            && prefix_images_match
         {
             self.tok_history.len()
         } else {
@@ -3595,7 +3681,7 @@ impl NemoChonkModel {
         let delta_tokens = &prompt_tokens[reused..];
         let mut stats = RunStats::default();
         let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
-        let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some();
+        let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some() && !prompt.has_images();
         let dim_bytes = self.cfg.dim * 4;
         let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
         history.extend_from_slice(prompt_tokens);
@@ -3606,6 +3692,7 @@ impl NemoChonkModel {
         let use_layer_prefill = self.ll_scratch.is_some()
             && self.all_moe_mxfp4
             && delta_tokens.len() > self.scratch.max_batch;
+        let mm_arg = if prompt.has_images() { Some(prompt) } else { None };
 
         if use_layer_prefill {
             let max_win = self.ll_scratch.as_ref().unwrap().max_win;
@@ -3616,6 +3703,7 @@ impl NemoChonkModel {
                 let is_last = end == delta_tokens.len();
                 let (gpu_arg, aborted) = self.forward_long_prefill(
                     win,
+                    mm_arg.map(|p| (p, reused + idx)),
                     idx,
                     delta_tokens.len(),
                     reused,
@@ -3649,7 +3737,15 @@ impl NemoChonkModel {
                 let end = (idx + self.scratch.max_batch).min(delta_tokens.len());
                 let chunk = &delta_tokens[idx..end];
                 let is_last = end == delta_tokens.len();
-                let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, is_last, &mut stats)?;
+                let (gpu_arg, _) = self.forward_tokens_mm(
+                    chunk,
+                    mm_arg.map(|p| (p, reused + idx)),
+                    false,
+                    greedy_fast && is_last,
+                    true,
+                    is_last,
+                    &mut stats,
+                )?;
                 if use_mtp {
                     // Feed MTP KV catchup in full `max_batch` chunks!
                     let stream = self.cuda.compute_stream;
@@ -3697,6 +3793,7 @@ impl NemoChonkModel {
                 }
             }
         }
+        self.committed_image_hashes = prompt.image_hashes.clone();
         let t_p = dur_s(t_prompt.elapsed());
         stats.prompt_tokens = delta_tokens.len();
         stats.prompt_time_s = t_p;

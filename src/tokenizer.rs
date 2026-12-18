@@ -390,7 +390,11 @@ impl Tokenizer {
                                 out.push_str("<think>");
                                 out.push_str(rc);
                                 out.push_str("</think>");
+                            } else if effort == "off" && !msg.content.starts_with("<think>") {
+                                out.push_str("<think></think>");
                             }
+                        } else if effort == "off" && !msg.content.starts_with("<think>") {
+                            out.push_str("<think></think>");
                         }
                     }
                     out.push_str(&msg.content);

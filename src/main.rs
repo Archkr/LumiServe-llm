@@ -13,6 +13,7 @@ mod server;
 mod spec;
 mod tiered;
 mod tokenizer;
+mod vision;
 
 #[cfg(test)]
 mod tests;
@@ -120,6 +121,10 @@ OPTIONS:
   --spec <MODE>         Speculative decoding: none | ngram | draft | mtp | dflash2
   --draft-model <PATH>  Small GGUF draft model for `--spec draft` or `--spec dflash2`
   --ple <PATH>          Optional Split-2 PLE Engram GGUF for Qwen4-35B-A3B (auto-detected if omitted)
+  --mmproj <PATH>       Optional vision projector GGUF (`mmproj*.gguf`, auto-detected if in model folder)
+  --no-mmproj           Disable automatic `mmproj*.gguf` discovery
+  --image <PATH>        Attach an image file for `run`/`bench`/`profile` (repeatable)
+  --image-max-tokens <N> Max visual tokens per image (default: 576 = 768x768)
   --spec-k <N>          Draft lookahead tokens K (default: 4)
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
@@ -149,6 +154,10 @@ struct CliArgs {
     spec: String,
     draft_model: Option<String>,
     ple_path: Option<String>,
+    mmproj: Option<String>,
+    no_mmproj: bool,
+    images: Vec<String>,
+    image_max_tokens: usize,
     spec_k: usize,
     runs: usize,
     cpu_only: bool,
@@ -193,6 +202,10 @@ fn parse_args() -> Result<CliArgs, String> {
         spec: "none".to_string(),
         draft_model: None,
         ple_path: None,
+        mmproj: None,
+        no_mmproj: false,
+        images: Vec::new(),
+        image_max_tokens: 576,
         spec_k: 4,
         runs: 2,
         cpu_only: false,
@@ -238,6 +251,10 @@ fn parse_args() -> Result<CliArgs, String> {
             "--spec" => { cli.spec = next(i)?; i += 2; }
             "--draft-model" | "--draft" => { cli.draft_model = Some(next(i)?); i += 2; }
             "--ple" => { cli.ple_path = Some(next(i)?); i += 2; }
+            "--mmproj" => { cli.mmproj = Some(next(i)?); i += 2; }
+            "--no-mmproj" => { cli.no_mmproj = true; i += 1; }
+            "--image" | "-i" => { cli.images.push(next(i)?); i += 2; }
+            "--image-max-tokens" => { cli.image_max_tokens = next(i)?.parse().map_err(|_| "bad --image-max-tokens")?; i += 2; }
             "--spec-k" => { cli.spec_k = next(i)?.parse().map_err(|_| "bad --spec-k")?; i += 2; }
             "--runs" => { cli.runs = next(i)?.parse().map_err(|_| "bad --runs")?; i += 2; }
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
@@ -355,6 +372,18 @@ fn run_main() -> Result<(), String> {
         other => return Err(format!("Unknown --spec mode: {other} (expected none|ngram|draft|mtp|dflash2)")),
     };
 
+    // Resolve optional vision projector (`--mmproj` explicit or auto-discovered `mmproj*.gguf` in model dir)
+    if let Some(ref mp) = cli.mmproj {
+        if !std::path::Path::new(mp).exists() {
+            return Err(format!("--mmproj file not found: {mp}"));
+        }
+    }
+    let mmproj_path = vision::auto_find_mmproj(
+        std::path::Path::new(&cli.model),
+        cli.mmproj.as_deref(),
+        cli.no_mmproj,
+    );
+
     // Detect Qwen4 (`qwen4exp`) architecture early and dispatch to dedicated Qwen4Model engine!
     let peek_arch = {
         let g = GgufFile::open(&cli.model)?;
@@ -376,17 +405,38 @@ fn run_main() -> Result<(), String> {
             &cli.model,
             cli.ple_path.as_deref(),
             if matches!(spec_mode, SpecMode::DFlash2 { .. }) { cli.draft_model.as_deref() } else { None },
+            mmproj_path.as_deref(),
+            cli.image_max_tokens,
             matches!(spec_mode, SpecMode::Mtp { .. }),
             Arc::clone(&cuda),
             Arc::clone(&kernels),
             &t_opts,
         )?;
-        let formatted = if cli.chat {
-            q4.tokenizer.format_chat_ex(&cli.prompt, None, cli.think)
-        } else {
+        let prompt_with_imgs = if cli.images.is_empty() {
             cli.prompt.clone()
+        } else {
+            let mut s = String::new();
+            for _ in &cli.images {
+                s.push_str(vision::IMAGE_SENTINEL);
+            }
+            s.push_str(&cli.prompt);
+            s
         };
-        let prompt_tokens = q4.tokenizer.encode(&formatted, None);
+        let formatted = if cli.chat || !cli.images.is_empty() {
+            q4.tokenizer.format_chat_ex(&prompt_with_imgs, None, cli.think)
+        } else {
+            prompt_with_imgs
+        };
+        let mm_prompt = if !cli.images.is_empty() {
+            let max_ctx = q4.max_seq;
+            let vis = q4
+                .vision
+                .as_mut()
+                .ok_or_else(|| "Images passed via --image, but no mmproj GGUF was found/loaded".to_string())?;
+            vision::build_multimodal_prompt(&formatted, &cli.images, &q4.tokenizer, vis, max_ctx)?
+        } else {
+            vision::MultimodalPrompt::text_only(q4.tokenizer.encode(&formatted, None))
+        };
         let sampler_cfg = SamplerConfig {
             temperature: cli.temp,
             top_k: cli.top_k,
@@ -403,7 +453,7 @@ fn run_main() -> Result<(), String> {
             "run" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut printer = StreamPrinter::new();
-                let (_toks, stats) = q4.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |tok, tkr| {
+                let (_toks, stats) = q4.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |tok, tkr| {
                     printer.push_token(tok, tkr);
                 })?;
                 printer.finish();
@@ -412,7 +462,7 @@ fn run_main() -> Result<(), String> {
             }
             "profile" => {
                 let mut sampler = Sampler::new(sampler_cfg);
-                let (toks, stats) = q4.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                let (toks, stats) = q4.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
                 println!("{}", q4.tokenizer.decode(&toks));
                 stats.print_summary(true);
                 return Ok(());
@@ -425,7 +475,7 @@ fn run_main() -> Result<(), String> {
                 let mut sample_out = String::new();
                 for r in 0..runs {
                     let mut sampler = Sampler::new(sampler_cfg.clone());
-                    let (toks, stats) = q4.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                    let (toks, stats) = q4.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
                     let tps = stats.decode_tps();
                     if tps > best_tps { best_tps = tps; }
                     sum_tps += tps;
@@ -449,10 +499,11 @@ fn run_main() -> Result<(), String> {
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut think_opt = cli.think;
+                let mut pending_imgs: Vec<String> = cli.images.clone();
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
                 eprintln!("\n=== lumiserve-llm Qwen4 Interactive Chat (live streaming) ===");
-                eprintln!("Commands: /think (toggle reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
+                eprintln!("Commands: /image <path> (attach image) | /think (toggle reasoning) | /stats | /clear | /exit\n");
                 loop {
                     print!("You> ");
                     let _ = io::stdout().flush();
@@ -461,6 +512,14 @@ fn run_main() -> Result<(), String> {
                     let msg = line.trim();
                     if msg.is_empty() { continue; }
                     if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
+                    if let Some(img_path) = msg.strip_prefix("/image ").map(str::trim) {
+                        if !img_path.is_empty() {
+                            let cleaned = img_path.trim_matches('"');
+                            pending_imgs.push(cleaned.to_string());
+                            eprintln!("[chat] Attached image ({} queued): {cleaned}", pending_imgs.len());
+                        }
+                        continue;
+                    }
                     if msg == "/think" {
                         let cur = think_opt.unwrap_or(false);
                         think_opt = Some(!cur);
@@ -469,6 +528,7 @@ fn run_main() -> Result<(), String> {
                     }
                     if msg == "/clear" || msg == "/reset" {
                         q4.reset_cache()?;
+                        pending_imgs.clear();
                         eprintln!("[chat] Context cleared (VRAM/RAM hot-expert caches kept warm!).\n");
                         continue;
                     }
@@ -480,12 +540,33 @@ fn run_main() -> Result<(), String> {
                         }
                         continue;
                     }
-                    let txt = q4.tokenizer.format_chat_ex(msg, None, think_opt);
-                    let toks = q4.tokenizer.encode(&txt, None);
+                    let turn_imgs = std::mem::take(&mut pending_imgs);
+                    let mut turn_msg = String::new();
+                    for _ in &turn_imgs {
+                        turn_msg.push_str(vision::IMAGE_SENTINEL);
+                    }
+                    turn_msg.push_str(msg);
+                    let txt = q4.tokenizer.format_chat_ex(&turn_msg, None, think_opt);
+                    let turn_mm = if !turn_imgs.is_empty() {
+                        let max_ctx = q4.max_seq;
+                        let Some(ref mut vis) = q4.vision else {
+                            eprintln!("[chat] Error: no mmproj loaded for vision!");
+                            continue;
+                        };
+                        match vision::build_multimodal_prompt(&txt, &turn_imgs, &q4.tokenizer, vis, max_ctx) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                eprintln!("[chat] Image error: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        vision::MultimodalPrompt::text_only(q4.tokenizer.encode(&txt, None))
+                    };
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
-                    let (gen_toks, stats) = q4.generate(&toks, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
+                    let (gen_toks, stats) = q4.generate_mm(&turn_mm, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
                         printer.push_token(t, tkr);
                     })?;
                     printer.finish();
@@ -526,17 +607,38 @@ fn run_main() -> Result<(), String> {
         };
         let mut nc = nemochonk::NemoChonkModel::load(
             &cli.model,
+            mmproj_path.as_deref(),
+            cli.image_max_tokens,
             matches!(spec_mode, SpecMode::Mtp { .. }),
             Arc::clone(&cuda),
             Arc::clone(&kernels),
             &t_opts,
         )?;
-        let formatted = if cli.chat {
-            nc.tokenizer.format_chat_ex(&cli.prompt, None, cli.think)
-        } else {
+        let prompt_with_imgs = if cli.images.is_empty() {
             cli.prompt.clone()
+        } else {
+            let mut s = String::new();
+            for _ in &cli.images {
+                s.push_str(vision::IMAGE_SENTINEL);
+            }
+            s.push_str(&cli.prompt);
+            s
         };
-        let prompt_tokens = nc.tokenizer.encode(&formatted, None);
+        let formatted = if cli.chat || !cli.images.is_empty() {
+            nc.tokenizer.format_chat_ex(&prompt_with_imgs, None, cli.think)
+        } else {
+            prompt_with_imgs
+        };
+        let mm_prompt = if !cli.images.is_empty() {
+            let max_ctx = nc.max_seq;
+            let vis = nc
+                .vision
+                .as_mut()
+                .ok_or_else(|| "Images passed via --image, but no Pixtral mmproj GGUF was found/loaded for NemoChonk".to_string())?;
+            vision::build_multimodal_prompt(&formatted, &cli.images, &nc.tokenizer, vis, max_ctx)?
+        } else {
+            vision::MultimodalPrompt::text_only(nc.tokenizer.encode(&formatted, None))
+        };
         let sampler_cfg = SamplerConfig {
             temperature: cli.temp,
             top_k: cli.top_k,
@@ -553,7 +655,7 @@ fn run_main() -> Result<(), String> {
             "run" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut printer = StreamPrinter::new();
-                let (_toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |tok, tkr| {
+                let (_toks, stats) = nc.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |tok, tkr| {
                     printer.push_token(tok, tkr);
                 })?;
                 printer.finish();
@@ -562,7 +664,7 @@ fn run_main() -> Result<(), String> {
             }
             "profile" => {
                 let mut sampler = Sampler::new(sampler_cfg);
-                let (toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                let (toks, stats) = nc.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
                 println!("{}", nc.tokenizer.decode(&toks));
                 stats.print_summary(true);
                 return Ok(());
@@ -575,7 +677,7 @@ fn run_main() -> Result<(), String> {
                 let mut sample_out = String::new();
                 for r in 0..runs {
                     let mut sampler = Sampler::new(sampler_cfg.clone());
-                    let (toks, stats) = nc.generate(&prompt_tokens, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                    let (toks, stats) = nc.generate_mm(&mm_prompt, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
                     let tps = stats.decode_tps();
                     if tps > best_tps { best_tps = tps; }
                     sum_tps += tps;
@@ -599,10 +701,11 @@ fn run_main() -> Result<(), String> {
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut think_opt = cli.think;
+                let mut pending_imgs: Vec<String> = cli.images.clone();
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
                 eprintln!("\n=== lumiserve-llm NemoChonk Interactive Chat (live streaming) ===");
-                eprintln!("Commands: /think (toggle high/low reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
+                eprintln!("Commands: /image <path> (attach image) | /think (toggle reasoning) | /stats | /clear | /exit\n");
                 loop {
                     print!("You> ");
                     let _ = io::stdout().flush();
@@ -611,6 +714,14 @@ fn run_main() -> Result<(), String> {
                     let msg = line.trim();
                     if msg.is_empty() { continue; }
                     if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
+                    if let Some(img_path) = msg.strip_prefix("/image ").map(str::trim) {
+                        if !img_path.is_empty() {
+                            let cleaned = img_path.trim_matches('"');
+                            pending_imgs.push(cleaned.to_string());
+                            eprintln!("[chat] Attached image ({} queued): {cleaned}", pending_imgs.len());
+                        }
+                        continue;
+                    }
                     if msg == "/think" {
                         let cur = think_opt.unwrap_or(false);
                         think_opt = Some(!cur);
@@ -619,6 +730,7 @@ fn run_main() -> Result<(), String> {
                     }
                     if msg == "/clear" || msg == "/reset" {
                         nc.reset_cache()?;
+                        pending_imgs.clear();
                         eprintln!("[chat] Context cleared (VRAM/RAM hot-expert caches kept warm!).\n");
                         continue;
                     }
@@ -630,12 +742,33 @@ fn run_main() -> Result<(), String> {
                         }
                         continue;
                     }
-                    let txt = nc.tokenizer.format_chat_ex(msg, None, think_opt);
-                    let toks = nc.tokenizer.encode(&txt, None);
+                    let turn_imgs = std::mem::take(&mut pending_imgs);
+                    let mut turn_msg = String::new();
+                    for _ in &turn_imgs {
+                        turn_msg.push_str(vision::IMAGE_SENTINEL);
+                    }
+                    turn_msg.push_str(msg);
+                    let txt = nc.tokenizer.format_chat_ex(&turn_msg, None, think_opt);
+                    let turn_mm = if !turn_imgs.is_empty() {
+                        let max_ctx = nc.max_seq;
+                        let Some(ref mut vis) = nc.vision else {
+                            eprintln!("[chat] Error: no Pixtral mmproj loaded for NemoChonk!");
+                            continue;
+                        };
+                        match vision::build_multimodal_prompt(&txt, &turn_imgs, &nc.tokenizer, vis, max_ctx) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                eprintln!("[chat] Image error: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        vision::MultimodalPrompt::text_only(nc.tokenizer.encode(&txt, None))
+                    };
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
-                    let (gen_toks, stats) = nc.generate(&toks, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
+                    let (gen_toks, stats) = nc.generate_mm(&turn_mm, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
                         printer.push_token(t, tkr);
                     })?;
                     printer.finish();

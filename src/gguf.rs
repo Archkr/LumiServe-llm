@@ -647,6 +647,13 @@ impl GgufFile {
         }
     }
 
+    pub fn get_f32_arr(&self, key: &str) -> Option<Vec<f32>> {
+        match self.metadata.get(key)? {
+            GgufValue::ArrF32(v) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo, String> {
         self.tensors
             .get(name)

@@ -5,7 +5,7 @@
 LumiServe-llm is a fork of [FerrousLLM](https://github.com/rohitrppatil9188/ferrous-llm) focused on serving huge 25 GB to 53+ GB local MoE models on consumer 4 GB to 8 GB GPUs without Out-of-Memory crashes or OS swap thrashing, built from the ground up for frontends like **Lumiverse**, **SillyTavern**, **OpenWebUI**, and OpenAI SDKs.
 
 - **Zero Dependencies, Single Binary:** Pure Rust `std` + direct OS FFI (`kernel32.dll` on Windows; `io_uring` + `O_DIRECT` + `mmap` on Linux) + dynamic CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`). No Python, no PyTorch, no Ollama, and no `llama.cpp` runtime needed.
-- **Built-in OpenAI HTTP/SSE Server (`serve`):** Full streaming SSE with `TCP_NODELAY`, 5-second `: prefill` keep-alives, instant client-disconnect/Stop abort, live prefill/decode telemetry, incremental KV/recurrent prefix cache reuse, and `[THINK]`/`<think>` reasoning extraction.
+- **Built-in OpenAI HTTP/SSE Server (`serve`):** Full streaming SSE with `TCP_NODELAY`, 5-second `: prefill` keep-alives, instant client-disconnect/Stop abort, live prefill/decode telemetry, incremental KV/recurrent prefix cache reuse, `[THINK]`/`<think>` reasoning extraction, and **Multimodal Vision** (`image_url` base64 data URIs & local paths via layer-streamed GPU `mmproj` encoders).
 - **NemoChonk-Nano-95B-A7B at 50K+ Context:** Multi-shard GGUF streaming (`53.36 GB` MXFP4), DeepSeek Sparse Attention (`DSA` top-2048 indexer), Gated Delta Product (`R=3`), Wide-Residual Hyper-Connections (`HC=3`), and `blk.40` MTP speculative decoding.
 - **195 T/s Layer-by-Layer GPU-Streamed Prefill:** Reads each SSD expert layer once per 12K-token window and computes it on the GPU via custom 64x32x32 shared-memory tiled MXFP4 GEMM kernels, prefilling **11,025 tokens in 56.5 seconds** on an 8 GB RTX 4070 Laptop GPU (10x faster than chunked CPU prefill).
 - **Safe 3-Tier Per-Expert Memory Engine:** Automatically budgets VRAM and system RAM (up to 128 GB+) while always leaving at least 1.5 to 2 GB free for your OS.
@@ -177,6 +177,9 @@ In interactive `chat` mode, type `/think` to toggle reasoning, `/stats` for cach
 | `--spec-k <N>` | `4` | Speculative lookahead tokens `K` |
 | `--draft-model <PATH>` | *(none)* | Draft GGUF for `--spec draft` or `--spec dflash2` |
 | `--ple <PATH>` | *(auto)* | Split-2 PLE Engram GGUF for Qwen4-35B-A3B |
+| `--mmproj <PATH>` | *(auto)* | Vision projector GGUF (`mmproj*.gguf`, auto-detected from model folder; `--no-mmproj` to disable) |
+| `--image`, `-i <PATH>` | *(none)* | Attach image(s) for `run` / `bench` / `profile` (repeatable); `/image <path>` in `chat` |
+| `--image-max-tokens <N>` | `576` | Max visual tokens per image (`576` = `768x768` on Qwen4) |
 | `--think` / `--no-think` | *(auto)* | Force reasoning block ON or OFF when supported |
 
 ---
@@ -193,10 +196,11 @@ Because LumiServe-llm is implemented from scratch rather than wrapping `llama.cp
   - `LFM2 / LFM2.5-MoE` (`lfm2moe`, e.g. 8B-A1B, 24B-A2B): ShortConv + GQA + MoE.
   - `gpt-oss` (`gpt-oss`, e.g. 20B): MXFP4 + SwiGLU-OAI + Attention Sinks.
 - **Dense Architectures:** `Llama` / `Mistral` / `SmolLM` (`llama`), `Qwen2 / Qwen2.5` (`qwen2`), `Qwen3` (`qwen3`).
+- **Multimodal Vision (`--mmproj`):** Qwen3-VL / Qwen4-VL (`qwen3vl_merger` with Interleaved M-RoPE) and Pixtral (`pixtral`, ready for NemoChonk / Mistral `mmproj` files) via layer-streamed GPU execution (`0 MiB` persistent VRAM), OpenAI `image_url` / base64 API, and CLI `--image` / `/image`.
 - **GGUF Quantizations:** `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M`/`Q4_K_S`), `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32` (single-file and multi-shard `*-00001-of-0000N.gguf`).
 
 ### Not Supported Yet
-- **Architectures:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, and Vision/Multimodal (VL) inputs (NemoChonk runs text-only). Unsupported GGUF architectures exit cleanly at load time.
+- **Architectures:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), and Qwen3.5/3.8 hybrid-dense. Unsupported GGUF architectures exit cleanly at load time.
 - **Quantizations:** I-quants (`IQ1`, `IQ2`, `IQ3`, `IQ4_XS`/`IQ4_NL`) and legacy `Q4_1`/`Q5_1`.
 - **Hardware / OS:** Requires an NVIDIA GPU on 64-bit Windows or Linux (x86-64). No CPU-only fallback, AMD/Intel GPU backend, macOS, or ARM builds yet.
 

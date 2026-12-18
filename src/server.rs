@@ -25,6 +25,7 @@ use crate::qwen4::Qwen4Model;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::spec::{SpecMode, generate_incremental_abortable};
 use crate::tokenizer::{ChatMessage, Tokenizer};
+use crate::vision::{IMAGE_SENTINEL, MultimodalPrompt, build_multimodal_prompt};
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -80,6 +81,73 @@ impl ServeEngine {
 
     pub fn arch_name(&self) -> &str {
         self.tokenizer().arch.as_str()
+    }
+
+    pub fn has_vision(&self) -> bool {
+        match self {
+            ServeEngine::NemoChonk(m) => m.vision.is_some(),
+            ServeEngine::Qwen4(m) => m.vision.is_some(),
+            ServeEngine::Generic { .. } => false,
+        }
+    }
+
+    pub fn build_multimodal_prompt(
+        &mut self,
+        formatted: &str,
+        image_sources: &[String],
+    ) -> Result<MultimodalPrompt, String> {
+        if image_sources.is_empty() {
+            return Ok(MultimodalPrompt::text_only(self.tokenizer().encode(formatted, None)));
+        }
+        match self {
+            ServeEngine::Qwen4(m) => {
+                let max_ctx = m.max_seq;
+                let Some(ref mut vis) = m.vision else {
+                    return Err("This request contains images, but no vision projector (--mmproj) is loaded. Place mmproj*.gguf next to the model or pass --mmproj <path>.".into());
+                };
+                build_multimodal_prompt(formatted, image_sources, &m.tokenizer, vis, max_ctx)
+            }
+            ServeEngine::NemoChonk(m) => {
+                let max_ctx = m.max_seq;
+                let Some(ref mut vis) = m.vision else {
+                    return Err("This request contains images, but no vision projector (--mmproj) is loaded for NemoChonk. Place a Pixtral mmproj*.gguf next to the model or pass --mmproj <path>.".into());
+                };
+                build_multimodal_prompt(formatted, image_sources, &m.tokenizer, vis, max_ctx)
+            }
+            ServeEngine::Generic { .. } => {
+                Err("Vision inputs are currently supported for Qwen4 (qwen4exp) and NemoChonk (nemochonk) with an mmproj GGUF.".into())
+            }
+        }
+    }
+
+    /// Run multimodal generation with prefix cache reuse, prefill progress/abort, and decode early-abort.
+    pub fn generate_incremental_mm<P, F>(
+        &mut self,
+        prompt: &MultimodalPrompt,
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
+        on_prefill: P,
+        on_token: F,
+    ) -> Result<(Vec<u32>, usize, RunStats), String>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(u32, &Tokenizer) -> bool,
+    {
+        match self {
+            ServeEngine::NemoChonk(m) => {
+                m.generate_incremental_mm(prompt, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+            }
+            ServeEngine::Qwen4(m) => {
+                m.generate_incremental_mm(prompt, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+            }
+            ServeEngine::Generic { .. } => {
+                if prompt.has_images() {
+                    return Err("Vision inputs are not supported on generic engine".into());
+                }
+                self.generate_incremental(&prompt.tokens, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+            }
+        }
     }
 
     /// Run generation with prefix cache reuse, prefill progress/abort, and decode early-abort.
@@ -871,14 +939,59 @@ fn next_req_id(prefix: &str) -> (String, u64) {
 // OpenAI Request Parsing Helpers
 // ============================================================================
 
-fn extract_message_content(val: &JsonValue) -> String {
+fn extract_image_part_url(part: &JsonValue) -> Option<String> {
+    let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ptype {
+        "image_url" | "input_image" => {
+            if let Some(iu) = part.get("image_url") {
+                if let Some(s) = iu.as_str() {
+                    return Some(s.to_string());
+                }
+                if let Some(s) = iu.get("url").and_then(|v| v.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(s) = part.get("url").and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+            None
+        }
+        "image" => {
+            if let Some(s) = part.get("image").and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+            if let Some(s) = part.get("url").and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+            if let Some(src) = part.get("source") {
+                if let Some(data) = src.get("data").and_then(|v| v.as_str()) {
+                    let mime = src
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png");
+                    if data.starts_with("data:") {
+                        return Some(data.to_string());
+                    }
+                    return Some(format!("data:{mime};base64,{data}"));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_message_content_mm(val: &JsonValue, images: &mut Vec<String>) -> String {
     match val {
         JsonValue::String(s) => s.clone(),
         JsonValue::Null => String::new(),
         JsonValue::Array(parts) => {
             let mut out = String::new();
             for p in parts {
-                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                if let Some(img_url) = extract_image_part_url(p) {
+                    images.push(img_url);
+                    out.push_str(IMAGE_SENTINEL);
+                } else if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
                     out.push_str(t);
                 } else if let Some(s) = p.as_str() {
                     out.push_str(s);
@@ -890,22 +1003,37 @@ fn extract_message_content(val: &JsonValue) -> String {
     }
 }
 
-fn parse_messages(req: &JsonValue) -> Result<Vec<ChatMessage>, String> {
+pub fn parse_messages_mm(req: &JsonValue) -> Result<(Vec<ChatMessage>, Vec<String>), String> {
     let arr = req
         .get("messages")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "Missing or invalid 'messages' array".to_string())?;
     let mut msgs = Vec::with_capacity(arr.len());
+    let mut images = Vec::new();
     for item in arr {
         let role = item
             .get("role")
             .and_then(|v| v.as_str())
             .unwrap_or("user")
             .to_string();
-        let content = item
+        let mut content = item
             .get("content")
-            .map(extract_message_content)
+            .map(|c| extract_message_content_mm(c, &mut images))
             .unwrap_or_default();
+        // Also support Ollama/SillyTavern top-level `message.images: [...]`
+        if let Some(extra_imgs) = item.get("images").and_then(|v| v.as_array()) {
+            let mut prefix = String::new();
+            for img in extra_imgs {
+                if let Some(s) = img.as_str() {
+                    images.push(s.to_string());
+                    prefix.push_str(IMAGE_SENTINEL);
+                }
+            }
+            if !prefix.is_empty() {
+                prefix.push_str(&content);
+                content = prefix;
+            }
+        }
         let reasoning_content = item
             .get("reasoning_content")
             .or_else(|| item.get("reasoning"))
@@ -914,7 +1042,7 @@ fn parse_messages(req: &JsonValue) -> Result<Vec<ChatMessage>, String> {
             .map(|s| s.to_string());
         msgs.push(ChatMessage { role, content, reasoning_content });
     }
-    Ok(msgs)
+    Ok((msgs, images))
 }
 
 fn parse_stop_sequences(req: &JsonValue) -> Vec<String> {
@@ -1192,7 +1320,7 @@ fn handle_chat_completions(
         }
     };
 
-    let messages = match parse_messages(&req_json) {
+    let (messages, image_sources) = match parse_messages_mm(&req_json) {
         Ok(m) => m,
         Err(e) => {
             write_error(stream, 400, "Bad Request", &e, "invalid_request_error");
@@ -1211,7 +1339,14 @@ fn handle_chat_completions(
         think_opt,
         reasoning_effort.as_deref(),
     );
-    let prompt_tokens = engine.tokenizer().encode(&formatted, None);
+    let mm_prompt = match engine.build_multimodal_prompt(&formatted, &image_sources) {
+        Ok(p) => p,
+        Err(e) => {
+            write_error(stream, 400, "Bad Request", &e, "invalid_request_error");
+            return;
+        }
+    };
+    let prompt_tokens = &mm_prompt.tokens;
     let max_ctx = engine.max_ctx();
     if prompt_tokens.is_empty() {
         write_error(stream, 400, "Bad Request", "Formatted prompt tokenized to 0 tokens", "invalid_request_error");
@@ -1261,8 +1396,8 @@ fn handle_chat_completions(
         let mut client_disconnected = false;
         let mut hit_eos = false;
 
-        let res = engine.generate_incremental(
-            &prompt_tokens,
+        let res = engine.generate_incremental_mm(
+            &mm_prompt,
             max_new,
             &mut sampler,
             cfg.spec_mode,
@@ -1357,8 +1492,8 @@ fn handle_chat_completions(
         let mut full_content = String::new();
         let mut hit_eos = false;
 
-        let res = engine.generate_incremental(
-            &prompt_tokens,
+        let res = engine.generate_incremental_mm(
+            &mm_prompt,
             max_new,
             &mut sampler,
             cfg.spec_mode,
@@ -1752,6 +1887,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
 
     let n_ctx = engine.max_ctx();
     let arch = engine.arch_name().to_string();
+    let has_vision = engine.has_vision();
     let created = unix_timestamp();
 
     eprintln!();
@@ -1761,6 +1897,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
     eprintln!("  Endpoint (Base URL) : http://{addr}/v1");
     eprintln!("  Model ID            : {} (arch: {arch})", cfg.model_id);
     eprintln!("  Context Length      : {n_ctx} tokens");
+    eprintln!("  Vision (Multimodal) : {}", if has_vision { "ENABLED (OpenAI image_url / base64)" } else { "disabled (no --mmproj loaded)" });
     eprintln!(
         "  Default Sampling    : temp={:.2}, top_p={:.2}, top_k={}, rep_pen={:.2}, max_tokens={}",
         cfg.default_sampler.temperature,
@@ -1816,20 +1953,23 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
             }
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let resp = format!(
-                    "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"lumiserve-llm\",\"max_model_len\":{},\"meta\":{{\"n_ctx_train\":{}}}}}]}}",
+                    "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"lumiserve-llm\",\"max_model_len\":{},\"vision\":{},\"meta\":{{\"n_ctx_train\":{},\"vision\":{}}}}}]}}",
                     json_quote(&cfg.model_id),
                     created,
                     n_ctx,
+                    has_vision,
                     n_ctx,
+                    has_vision,
                 );
                 write_json_response(&mut stream, 200, "OK", &resp);
             }
             ("GET", "/props") => {
                 let resp = format!(
-                    "{{\"default_generation_settings\":{{\"n_ctx\":{},\"model\":{}}},\"total_slots\":1,\"model_path\":{}}}",
+                    "{{\"default_generation_settings\":{{\"n_ctx\":{},\"model\":{}}},\"total_slots\":1,\"model_path\":{},\"modalities\":{{\"vision\":{},\"audio\":false}}}}",
                     n_ctx,
                     json_quote(&cfg.model_id),
                     json_quote(&cfg.model_path),
+                    has_vision,
                 );
                 write_json_response(&mut stream, 200, "OK", &resp);
             }
