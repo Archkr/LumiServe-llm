@@ -2684,3 +2684,110 @@ fn test_kv_cache_quants_gpu_and_cpu() {
         assert!(max_mqa_diff < 1e-5, "DSA Sparse MQA {}/{} diverged from GQA: {max_mqa_diff}", kt.name(), vt.name());
     }
 }
+
+#[test]
+fn test_qwen4_tiled_expert_gemm_all_quants() {
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = GpuKernels::load(&cuda).expect("PTX load failed");
+    let stream = cuda.compute_stream;
+
+    let mut seed = 0x7177_656e_3400_1234u64;
+    let (win, dim, effn, m) = (67usize, 512usize, 256usize, 43usize);
+    let x_all: Vec<f32> = (0..win * dim).map(|_| pseudo_rng(&mut seed) * 0.4).collect();
+    let tok_idx: Vec<i32> = (0..m).map(|i| ((i * 13 + 5) % win) as i32).collect();
+    // Ensure unique token indices (as top-K guarantees per expert)
+    let mut seen = std::collections::HashSet::new();
+    let mut tok_idx_u = Vec::with_capacity(m);
+    for t in 0..win {
+        let idx = ((t * 17 + 3) % win) as i32;
+        if seen.insert(idx) {
+            tok_idx_u.push(idx);
+            if tok_idx_u.len() == m { break; }
+        }
+    }
+    let _ = tok_idx;
+    let weights: Vec<f32> = (0..m).map(|_| 0.1 + 0.8 * pseudo_rng(&mut seed).abs()).collect();
+    let base_acc: Vec<f32> = (0..win * dim).map(|_| pseudo_rng(&mut seed) * 0.2).collect();
+
+    let d_x = GpuBuf::from_f32(&cuda, &x_all).unwrap();
+    let d_ti = GpuBuf::from_bytes(&cuda, unsafe {
+        std::slice::from_raw_parts(tok_idx_u.as_ptr() as *const u8, tok_idx_u.len() * 4)
+    }).unwrap();
+    let d_w = GpuBuf::from_f32(&cuda, &weights).unwrap();
+    let d_yg = GpuBuf::alloc(&cuda, m * effn * 4).unwrap();
+    let d_ym = GpuBuf::alloc(&cuda, m * effn * 4).unwrap();
+
+    let cases = [
+        (GgmlType::Q4K,  GgmlType::Q6K,  GgmlType::Q6K),  // Qwen4-35B-A3B Q4_K_M exact layout!
+        (GgmlType::Q5K,  GgmlType::Q5K,  GgmlType::Q6K),  // Qwen4 UD-Q6_K / Q5_K_M layout!
+        (GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q2K),
+        (GgmlType::Q3K,  GgmlType::Q4K,  GgmlType::Q3K),
+    ];
+
+    for (g_ty, u_ty, d_ty) in cases {
+        let mut wg_raw = Vec::with_capacity(effn * g_ty.row_bytes(dim));
+        let mut wu_raw = Vec::with_capacity(effn * u_ty.row_bytes(dim));
+        let mut wd_raw = Vec::with_capacity(dim * d_ty.row_bytes(effn));
+        let mut wg_f32 = vec![0.0f32; effn * dim];
+        let mut wu_f32 = vec![0.0f32; effn * dim];
+        let mut wd_f32 = vec![0.0f32; dim * effn];
+        for r in 0..effn {
+            let rg = make_random_quant_row(g_ty, dim, &mut seed);
+            dequantize_row(g_ty, &rg, &mut wg_f32[r * dim..(r + 1) * dim]);
+            wg_raw.extend_from_slice(&rg);
+            let ru = make_random_quant_row(u_ty, dim, &mut seed);
+            dequantize_row(u_ty, &ru, &mut wu_f32[r * dim..(r + 1) * dim]);
+            wu_raw.extend_from_slice(&ru);
+        }
+        for r in 0..dim {
+            let rd = make_random_quant_row(d_ty, effn, &mut seed);
+            dequantize_row(d_ty, &rd, &mut wd_f32[r * effn..(r + 1) * effn]);
+            wd_raw.extend_from_slice(&rd);
+        }
+
+        let d_wg = GpuBuf::from_bytes(&cuda, &wg_raw).unwrap();
+        let d_wu = GpuBuf::from_bytes(&cuda, &wu_raw).unwrap();
+        let d_wd = GpuBuf::from_bytes(&cuda, &wd_raw).unwrap();
+        let d_acc = GpuBuf::from_f32(&cuda, &base_acc).unwrap();
+
+        kernels.q4_expert_gemm_gather(&cuda, d_wg.ptr, g_ty, d_x.ptr, d_ti.ptr, 0, d_yg.ptr, effn as i32, dim as i32, m as i32, stream).unwrap();
+        kernels.q4_expert_gemm_gather(&cuda, d_wu.ptr, u_ty, d_x.ptr, d_ti.ptr, d_yg.ptr, d_ym.ptr, effn as i32, dim as i32, m as i32, stream).unwrap();
+        kernels.q4_expert_gemm_down_scatter(&cuda, d_wd.ptr, d_ty, d_ym.ptr, d_ti.ptr, d_w.ptr, d_acc.ptr, dim as i32, effn as i32, m as i32, stream).unwrap();
+        cuda.sync_stream(stream).unwrap();
+
+        let mut got = vec![0.0f32; win * dim];
+        cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) }, d_acc.ptr).unwrap();
+
+        // Exact FP32 reference
+        let mut ref_acc = base_acc.clone();
+        for mi in 0..m {
+            let ti = tok_idx_u[mi] as usize;
+            let x = &x_all[ti * dim..(ti + 1) * dim];
+            let mut mid = vec![0.0f32; effn];
+            for r in 0..effn {
+                let g: f32 = wg_f32[r * dim..(r + 1) * dim].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                let u: f32 = wu_f32[r * dim..(r + 1) * dim].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                mid[r] = (g / (1.0 + (-g).exp())) * u;
+            }
+            let w = weights[mi];
+            for r in 0..dim {
+                let dv: f32 = wd_f32[r * effn..(r + 1) * effn].iter().zip(mid.iter()).map(|(a, b)| a * b).sum();
+                ref_acc[ti * dim + r] += w * dv;
+            }
+        }
+
+        let mut max_abs = 0.0f32;
+        let mut max_ref = 0.0f32;
+        for (&a, &b) in got.iter().zip(ref_acc.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+            max_ref = max_ref.max(b.abs());
+        }
+        let rel = max_abs / max_ref.max(1e-6);
+        eprintln!(
+            "  [Qwen4 Tiled Expert GEMM {:?}/{:?}/{:?} M={m}] rel_err={rel:.2e} (max_abs={max_abs:.2e})",
+            g_ty, u_ty, d_ty
+        );
+        assert!(rel < 1e-4, "Qwen4 Tiled Expert GEMM {:?}/{:?}/{:?} mismatch: rel={rel}", g_ty, u_ty, d_ty);
+    }
+}

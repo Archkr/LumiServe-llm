@@ -147,6 +147,7 @@ pub struct GpuKernels {
 
     pub fn_kv_update_f16: CuFunction,
     pub fn_gqa_attn_f16: CuFunction,
+    pub fn_gqa_attn_prefill: CuFunction,
 
     pub fn_q4_hc_init: CuFunction,
     pub fn_q4_hc_pre_norm: CuFunction,
@@ -167,6 +168,8 @@ pub struct GpuKernels {
     pub fn_q4_hc_stream_mean: CuFunction,
     pub fn_df2_dyn_conv: CuFunction,
     pub fn_df2_topk16: CuFunction,
+    pub fn_q4_exp_gemm_gather: CuFunction,
+    pub fn_q4_exp_gemm_down: CuFunction,
 
     pub fn_nc_hc_read_rms: CuFunction,
     pub fn_nc_hc_write: CuFunction,
@@ -291,6 +294,7 @@ impl GpuKernels {
 
             fn_kv_update_f16: ctx.get_fn(mod_attn, "kv_cache_update_f16")?,
             fn_gqa_attn_f16: ctx.get_fn(mod_attn, "gqa_attention_f16")?,
+            fn_gqa_attn_prefill: ctx.get_fn(mod_attn, "gqa_attention_prefill")?,
 
             fn_q4_hc_init: ctx.get_fn(mod_qwen4, "qwen4_hc_init_repeat")?,
             fn_q4_hc_pre_norm: ctx.get_fn(mod_qwen4, "qwen4_hc_pre_norm_q8_1")?,
@@ -311,6 +315,8 @@ impl GpuKernels {
             fn_q4_hc_stream_mean: ctx.get_fn(mod_qwen4, "qwen4_hc_stream_mean_pack")?,
             fn_df2_dyn_conv: ctx.get_fn(mod_qwen4, "dflash2_grouped_dyn_conv")?,
             fn_df2_topk16: ctx.get_fn(mod_qwen4, "dflash2_topk16_f32")?,
+            fn_q4_exp_gemm_gather: ctx.get_fn(mod_qwen4, "qwen4_expert_gemm_gather")?,
+            fn_q4_exp_gemm_down: ctx.get_fn(mod_qwen4, "qwen4_expert_gemm_down_scatter")?,
 
             fn_nc_hc_read_rms: ctx.get_fn(mod_nemochonk, "nemochonk_hc_read_rms_q8_1")?,
             fn_nc_hc_write: ctx.get_fn(mod_nemochonk, "nemochonk_hc_write")?,
@@ -1349,6 +1355,38 @@ impl GpuKernels {
         let mut p_sc = scale;
         let mut p_kt = k_type;
         let mut p_vt = v_type;
+        // FlashAttention-2 16-query tiled prefill path: 16x fewer KV cache reads during long prefill!
+        if batch >= 8 && d_pos_ptr == 0 && (head_dim & 31) == 0 && head_dim <= 256 {
+            let mut p_b = batch;
+            let mut args_pf: [*mut c_void; 16] = [
+                &mut p_q as *mut _ as *mut c_void,
+                &mut p_kc as *mut _ as *mut c_void,
+                &mut p_vc as *mut _ as *mut c_void,
+                &mut p_sk as *mut _ as *mut c_void,
+                &mut p_og as *mut _ as *mut c_void,
+                &mut p_o as *mut _ as *mut c_void,
+                &mut p_oq as *mut _ as *mut c_void,
+                &mut p_nq as *mut _ as *mut c_void,
+                &mut p_nkv as *mut _ as *mut c_void,
+                &mut p_hd as *mut _ as *mut c_void,
+                &mut p_sp as *mut _ as *mut c_void,
+                &mut p_b as *mut _ as *mut c_void,
+                &mut p_ws as *mut _ as *mut c_void,
+                &mut p_sc as *mut _ as *mut c_void,
+                &mut p_kt as *mut _ as *mut c_void,
+                &mut p_vt as *mut _ as *mut c_void,
+            ];
+            let kv_group = (n_q_heads / n_kv_heads).max(1);
+            let grid_y = ((batch * kv_group + 15) / 16) as u32;
+            return ctx.launch(
+                self.fn_gqa_attn_prefill,
+                (n_kv_heads as u32, grid_y, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args_pf,
+            );
+        }
         let mut args: [*mut c_void; 16] = [
             &mut p_q as *mut _ as *mut c_void,
             &mut p_kc as *mut _ as *mut c_void,
@@ -1874,6 +1912,94 @@ impl GpuKernels {
             &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_df2_topk16, (batch as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_expert_gemm_gather(
+        &self,
+        ctx: &CudaContext,
+        w_ptr: CuDevicePtr,
+        w_ty: GgmlType,
+        x_in: CuDevicePtr,
+        tok_idx: CuDevicePtr,
+        gate_in: CuDevicePtr,
+        y_out: CuDevicePtr,
+        n: i32,
+        k: i32,
+        m: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        if m <= 0 {
+            return Ok(());
+        }
+        let mut a0 = w_ptr;
+        let mut a1 = w_ty as u32 as i32;
+        let mut a2 = x_in;
+        let mut a3 = tok_idx;
+        let mut a4 = gate_in;
+        let mut a5 = y_out;
+        let mut a6 = n;
+        let mut a7 = k;
+        let mut a8 = m;
+        let mut args: [*mut c_void; 9] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            self.fn_q4_exp_gemm_gather,
+            (((n + 63) / 64) as u32, ((m + 31) / 32) as u32, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4_expert_gemm_down_scatter(
+        &self,
+        ctx: &CudaContext,
+        w_down: CuDevicePtr,
+        w_ty: GgmlType,
+        x_mid: CuDevicePtr,
+        tok_idx: CuDevicePtr,
+        weights: CuDevicePtr,
+        y_acc: CuDevicePtr,
+        n: i32,
+        k: i32,
+        m: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        if m <= 0 {
+            return Ok(());
+        }
+        let mut a0 = w_down;
+        let mut a1 = w_ty as u32 as i32;
+        let mut a2 = x_mid;
+        let mut a3 = tok_idx;
+        let mut a4 = weights;
+        let mut a5 = y_acc;
+        let mut a6 = n;
+        let mut a7 = k;
+        let mut a8 = m;
+        let mut args: [*mut c_void; 9] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void, &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(
+            self.fn_q4_exp_gemm_down,
+            (((n + 63) / 64) as u32, ((m + 31) / 32) as u32, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
     }
 
     // ========================================================================

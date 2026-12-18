@@ -1010,3 +1010,368 @@ extern "C" __global__ void dflash2_topk16_f32(
         }
     }
 }
+
+// ============================================================================
+// 16. Shared-Memory Tiled Single-Expert Quantized GEMM for Qwen4 Long Prefill
+//     64x32x32 tiles with 4x4 register outer-product FMA (128 threads/CTA).
+//     Supports Q4_K(12), Q5_K(13), Q6_K(14), Q8_0(8), Q2_K(10), Q3_K(11),
+//     Q4_0(2), Q5_0(6), BF16(30), F16(1).
+// ============================================================================
+template <int FixedTy>
+__device__ __forceinline__ void q4_dequant_tile32(
+    const void* __restrict__ W,
+    int runtime_ty,
+    int row,
+    int K,
+    int blk32,
+    int w_r,
+    int w_h, // 0 -> k=0..15, 1 -> k=16..31
+    float (&s_W)[32][65]
+) {
+    const int ty = (FixedTy >= 0) ? FixedTy : runtime_ty;
+    int j0 = w_h << 4;
+    if (ty == 12) { // Q4_K
+        int kblk = blk32 >> 3;
+        int sb = blk32 & 7;
+        int nb_k = K >> 8;
+        const block_q4_K* wb = ((const block_q4_K*)W) + (size_t)row * nb_k + kblk;
+        uint8_t sc, mn;
+        get_scale_min_k4(sb, wb->scales, &sc, &mn);
+        float d = __half2float(wb->d) * (float)sc;
+        float dm = __half2float(wb->dmin) * (float)mn;
+        const uint8_t* q = wb->qs + (sb >> 1) * 32 + j0;
+        int odd = sb & 1;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = __ldg(q + j);
+            int qv = odd ? (b >> 4) : (b & 0x0F);
+            s_W[j0 + j][w_r] = fmaf(d, (float)qv, -dm);
+        }
+    } else if (ty == 13) { // Q5_K
+        int kblk = blk32 >> 3;
+        int sb = blk32 & 7;
+        int nb_k = K >> 8;
+        const block_q5_K* wb = ((const block_q5_K*)W) + (size_t)row * nb_k + kblk;
+        uint8_t sc, mn;
+        get_scale_min_k4(sb, wb->scales, &sc, &mn);
+        float d = __half2float(wb->d) * (float)sc;
+        float dm = __half2float(wb->dmin) * (float)mn;
+        const uint8_t* q = wb->qs + (sb >> 1) * 32 + j0;
+        const uint8_t* qh = wb->qh + j0;
+        int odd = sb & 1;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = __ldg(q + j);
+            uint8_t hb = __ldg(qh + j);
+            int lo = odd ? (b >> 4) : (b & 0x0F);
+            int qv = lo | (((hb >> sb) & 1) << 4);
+            s_W[j0 + j][w_r] = fmaf(d, (float)qv, -dm);
+        }
+    } else if (ty == 14) { // Q6_K
+        int kblk = blk32 >> 3;
+        int sb = blk32 & 7;
+        int nb_k = K >> 8;
+        int half_idx = sb >> 2;
+        int part = sb & 3;
+        const block_q6_K* wb = ((const block_q6_K*)W) + (size_t)row * nb_k + kblk;
+        float d = __half2float(wb->d);
+        float d_sc = d * (float)wb->scales[half_idx * 8 + part * 2 + w_h];
+        const uint8_t* ql = wb->ql + half_idx * 64 + ((part & 1) ? 32 : 0) + j0;
+        const uint8_t* qh = wb->qh + half_idx * 32 + j0;
+        int qh_sh = part * 2;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t bl = __ldg(ql + j);
+            uint8_t bh = __ldg(qh + j);
+            int lo = (part >= 2) ? (bl >> 4) : (bl & 0x0F);
+            int hi = (bh >> qh_sh) & 3;
+            s_W[j0 + j][w_r] = d_sc * (float)((lo | (hi << 4)) - 32);
+        }
+    } else if (ty == 8) { // Q8_0
+        int nb32 = K >> 5;
+        const block_q8_0* wb = ((const block_q8_0*)W) + (size_t)row * nb32 + blk32;
+        float d = __half2float(wb->d);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s_W[j0 + j][w_r] = d * (float)wb->qs[j0 + j];
+        }
+    } else if (ty == 2) { // Q4_0
+        int nb32 = K >> 5;
+        const block_q4_0* wb = ((const block_q4_0*)W) + (size_t)row * nb32 + blk32;
+        float d = __half2float(wb->d);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = __ldg(wb->qs + j);
+            int qv = (w_h ? (b >> 4) : (b & 0x0F)) - 8;
+            s_W[j0 + j][w_r] = d * (float)qv;
+        }
+    } else if (ty == 6) { // Q5_0
+        int nb32 = K >> 5;
+        const block_q5_0* wb = ((const block_q5_0*)W) + (size_t)row * nb32 + blk32;
+        float d = __half2float(wb->d);
+        uint32_t qh = load_u32_unaligned(wb->qh);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t b = __ldg(wb->qs + j);
+            int lo = w_h ? (b >> 4) : (b & 0x0F);
+            int bit = (qh >> (j0 + j)) & 1;
+            s_W[j0 + j][w_r] = d * (float)((lo | (bit << 4)) - 16);
+        }
+    } else if (ty == 10) { // Q2_K
+        int kblk = blk32 >> 3;
+        int sb = blk32 & 7;
+        int nb_k = K >> 8;
+        int half_idx = sb >> 2;
+        int part = sb & 3;
+        const block_q2_K* wb = ((const block_q2_K*)W) + (size_t)row * nb_k + kblk;
+        uint8_t sc = wb->scales[sb * 2 + w_h];
+        float dl = __half2float(wb->d) * (float)(sc & 0x0F);
+        float ml = __half2float(wb->dmin) * (float)(sc >> 4);
+        const uint8_t* q = wb->qs + half_idx * 32 + j0;
+        int sh = part * 2;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s_W[j0 + j][w_r] = fmaf(dl, (float)((__ldg(q + j) >> sh) & 3), -ml);
+        }
+    } else if (ty == 11) { // Q3_K
+        int kblk = blk32 >> 3;
+        int sb = blk32 & 7;
+        int nb_k = K >> 8;
+        int half_idx = sb >> 2;
+        int part = sb & 3;
+        const block_q3_K* wb = ((const block_q3_K*)W) + (size_t)row * nb_k + kblk;
+        int sc_idx = sb * 2 + w_h;
+        uint32_t a0 = load_u32_unaligned(wb->scales + 0);
+        uint32_t a1 = load_u32_unaligned(wb->scales + 4);
+        uint32_t tmp = load_u32_unaligned(wb->scales + 8);
+        uint32_t u = (sc_idx < 4) ? ((a0 & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4))
+                   : (sc_idx < 8) ? ((a1 & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4))
+                   : (sc_idx < 12) ? (((a0 >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4))
+                                   : (((a1 >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4));
+        int sc_val = (int)((u >> ((sc_idx & 3) * 8)) & 0xFFu) - 32;
+        float dl = __half2float(wb->d) * (float)sc_val;
+        const uint8_t* q = wb->qs + half_idx * 32 + j0;
+        const uint8_t* hm = wb->hmask + j0;
+        int sh = part * 2;
+        uint8_t m = (uint8_t)(1u << sb);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int qv = (int)((__ldg(q + j) >> sh) & 3) - ((__ldg(hm + j) & m) ? 0 : 4);
+            s_W[j0 + j][w_r] = dl * (float)qv;
+        }
+    } else if (ty == 30) { // BF16
+        const uint16_t* wp = ((const uint16_t*)W) + (size_t)row * K + (blk32 << 5) + j0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s_W[j0 + j][w_r] = bf16_to_fp32(__ldg(wp + j));
+        }
+    } else { // F16
+        const __half* wp = ((const __half*)W) + (size_t)row * K + (blk32 << 5) + j0;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s_W[j0 + j][w_r] = __half2float(__ldg(wp + j));
+        }
+    }
+}
+
+template <int FixedTy>
+__device__ __forceinline__ void q4_expert_gemm_loop(
+    const void* __restrict__ W,
+    int runtime_ty,
+    const float* __restrict__ X_in,
+    const int* __restrict__ s_ti, // if non-null, gathers X_in[s_ti[c]]; else reads X_in[m0 + c]
+    int n0,
+    int m0,
+    int N,
+    int K,
+    int M,
+    int tid,
+    int r_base,
+    int c_base,
+    float (&s_W)[32][65],
+    float (&s_X)[32][33],
+    float (&acc)[4][4]
+) {
+    int nb32 = K >> 5;
+    int w_r = tid >> 1;    // 0..63
+    int w_h = tid & 1;     // 0 or 1
+    int x_k = tid & 31;    // 0..31 (coalesced)
+    int x_c0 = tid >> 5;   // 0..3
+
+    for (int blk = 0; blk < nb32; ++blk) {
+        if (n0 + w_r < N) {
+            q4_dequant_tile32<FixedTy>(W, runtime_ty, n0 + w_r, K, blk, w_r, w_h, s_W);
+        } else {
+            int j0 = w_h << 4;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) s_W[j0 + j][w_r] = 0.0f;
+        }
+
+        int base_k = blk << 5;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int c = x_c0 + (u << 2);
+            if (m0 + c < M) {
+                int row_x = (s_ti != nullptr) ? s_ti[c] : (m0 + c);
+                s_X[x_k][c] = __ldg(X_in + (size_t)row_x * K + base_k + x_k);
+            } else {
+                s_X[x_k][c] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float w0 = s_W[k][r_base + 0];
+            float w1 = s_W[k][r_base + 1];
+            float w2 = s_W[k][r_base + 2];
+            float w3 = s_W[k][r_base + 3];
+            float x0 = s_X[k][c_base + 0];
+            float x1 = s_X[k][c_base + 1];
+            float x2 = s_X[k][c_base + 2];
+            float x3 = s_X[k][c_base + 3];
+            acc[0][0] = fmaf(w0, x0, acc[0][0]); acc[0][1] = fmaf(w0, x1, acc[0][1]); acc[0][2] = fmaf(w0, x2, acc[0][2]); acc[0][3] = fmaf(w0, x3, acc[0][3]);
+            acc[1][0] = fmaf(w1, x0, acc[1][0]); acc[1][1] = fmaf(w1, x1, acc[1][1]); acc[1][2] = fmaf(w1, x2, acc[1][2]); acc[1][3] = fmaf(w1, x3, acc[1][3]);
+            acc[2][0] = fmaf(w2, x0, acc[2][0]); acc[2][1] = fmaf(w2, x1, acc[2][1]); acc[2][2] = fmaf(w2, x2, acc[2][2]); acc[2][3] = fmaf(w2, x3, acc[2][3]);
+            acc[3][0] = fmaf(w3, x0, acc[3][0]); acc[3][1] = fmaf(w3, x1, acc[3][1]); acc[3][2] = fmaf(w3, x2, acc[3][2]); acc[3][3] = fmaf(w3, x3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+}
+
+// Gather-input single-expert quantized GEMM:
+//   If gate_in == nullptr: Y_out[m, r] = dot(W[r, :], X_in[tok_idx[m], :])
+//   If gate_in != nullptr: Y_out[m, r] = silu(gate_in[m, r]) * dot(W[r, :], X_in[tok_idx[m], :])
+// Grid: ((N + 63) / 64, (M + 31) / 32), Block: (128)
+extern "C" __global__ void __launch_bounds__(128, 4) qwen4_expert_gemm_gather(
+    const void* __restrict__ W,
+    int w_ty,
+    const float* __restrict__ X_in,
+    const int* __restrict__ tok_idx,
+    const float* __restrict__ gate_in, // optional: if non-null, applies silu(gate_in) * up_acc!
+    float* __restrict__ Y_out,
+    int N,
+    int K,
+    int M
+) {
+    int tid = threadIdx.x;
+    int tx = tid & 7;
+    int ty = tid >> 3;
+    int n0 = blockIdx.x << 6;
+    int m0 = blockIdx.y << 5;
+    if (n0 >= N || m0 >= M) return;
+
+    __shared__ float s_W[32][65];
+    __shared__ float s_X[32][33];
+    __shared__ int s_ti[32];
+
+    if (tid < 32) {
+        s_ti[tid] = (m0 + tid < M) ? tok_idx[m0 + tid] : 0;
+    }
+    __syncthreads();
+
+    float acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
+    int r_base = ty << 2;
+    int c_base = tx << 2;
+
+    if (w_ty == 12) {
+        q4_expert_gemm_loop<12>(W, w_ty, X_in, s_ti, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 13) {
+        q4_expert_gemm_loop<13>(W, w_ty, X_in, s_ti, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 14) {
+        q4_expert_gemm_loop<14>(W, w_ty, X_in, s_ti, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 8) {
+        q4_expert_gemm_loop<8>(W, w_ty, X_in, s_ti, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else {
+        q4_expert_gemm_loop<-1>(W, w_ty, X_in, s_ti, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    }
+
+    #pragma unroll
+    for (int dc = 0; dc < 4; ++dc) {
+        int m = m0 + c_base + dc;
+        if (m < M) {
+            #pragma unroll
+            for (int dr = 0; dr < 4; ++dr) {
+                int r = n0 + r_base + dr;
+                if (r < N) {
+                    float v = acc[dr][dc];
+                    if (gate_in != nullptr) {
+                        float g = gate_in[(size_t)m * N + r];
+                        v = (g / (1.0f + expf(-g))) * v;
+                    }
+                    Y_out[(size_t)m * N + r] = v;
+                }
+            }
+        }
+    }
+}
+
+// Single-expert quantized GEMM Down + race-free weighted Scatter-Add:
+//   Y_acc[tok_idx[m], r] += weights[m] * dot(W_down[r, :], X_mid[m, :])
+// Grid: ((N + 63) / 64, (M + 31) / 32), Block: (128)
+extern "C" __global__ void __launch_bounds__(128, 4) qwen4_expert_gemm_down_scatter(
+    const void* __restrict__ W_down,
+    int w_ty,
+    const float* __restrict__ X_mid,
+    const int* __restrict__ tok_idx,
+    const float* __restrict__ weights,
+    float* __restrict__ Y_acc,
+    int N,
+    int K,
+    int M
+) {
+    int tid = threadIdx.x;
+    int tx = tid & 7;
+    int ty = tid >> 3;
+    int n0 = blockIdx.x << 6;
+    int m0 = blockIdx.y << 5;
+    if (n0 >= N || m0 >= M) return;
+
+    __shared__ float s_W[32][65];
+    __shared__ float s_X[32][33];
+
+    float acc[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
+    int r_base = ty << 2;
+    int c_base = tx << 2;
+
+    if (w_ty == 12) {
+        q4_expert_gemm_loop<12>(W_down, w_ty, X_mid, nullptr, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 13) {
+        q4_expert_gemm_loop<13>(W_down, w_ty, X_mid, nullptr, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 14) {
+        q4_expert_gemm_loop<14>(W_down, w_ty, X_mid, nullptr, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else if (w_ty == 8) {
+        q4_expert_gemm_loop<8>(W_down, w_ty, X_mid, nullptr, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    } else {
+        q4_expert_gemm_loop<-1>(W_down, w_ty, X_mid, nullptr, n0, m0, N, K, M, tid, r_base, c_base, s_W, s_X, acc);
+    }
+
+    #pragma unroll
+    for (int dc = 0; dc < 4; ++dc) {
+        int m = m0 + c_base + dc;
+        if (m < M) {
+            int ti = tok_idx[m];
+            float w = weights[m];
+            #pragma unroll
+            for (int dr = 0; dr < 4; ++dr) {
+                int r = n0 + r_base + dr;
+                if (r < N) {
+                    Y_acc[(size_t)ti * N + r] = fmaf(w, acc[dr][dc], Y_acc[(size_t)ti * N + r]);
+                }
+            }
+        }
+    }
+}
+
+
+
