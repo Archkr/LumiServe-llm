@@ -168,6 +168,7 @@ In interactive `chat` mode, type `/think` to toggle reasoning, `/stats` for cach
 | `--cache-type-v`, `-ctv <TYPE>` | `f16` | Override V cache quant independently |
 | `--host <ADDR>` | `127.0.0.1` | Bind address for `serve` |
 | `--port <N>` | `8080` | TCP port for `serve` |
+| `--alias`, `-a <NAME>` | *(auto)* | Override served model ID/name for `serve` (default: derived from GGUF filename) |
 | `--reasoning-format <M>` | `auto` | Reasoning split in `serve`: `auto` (`reasoning_content`) or `none` (inline) |
 | `--max-tokens`, `-n <N>` | `128` (`512` chat, `2048` serve) | Max generated tokens |
 | `--temp <F>` | `0.0` (`0.7` chat/serve) | Sampling temperature (`0.0` uses GPU argmax fast path) |

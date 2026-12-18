@@ -106,6 +106,7 @@ OPTIONS:
   --chat                Wrap prompt in architecture chat template
   --host <ADDR>         Bind address for `serve` (default: 127.0.0.1)
   --port <N>            TCP port for `serve` (default: 8080)
+  --alias, -a <NAME>    Override served model ID/name for `serve` (default: derived from filename)
   --reasoning-format <M> Reasoning extraction for `serve`: auto | none (default: auto)
   --max-tokens <N>      Tokens to generate (default: 128, chat: 512, serve: 2048)
   --ctx <N>             Max context / KV cache length (default: 2048)
@@ -209,6 +210,7 @@ struct CliArgs {
     preload: bool,
     host: String,
     port: u16,
+    alias: Option<String>,
     reasoning_format: server::ReasoningFormat,
 }
 
@@ -278,6 +280,7 @@ fn parse_args() -> Result<CliArgs, String> {
         preload: true,
         host: "127.0.0.1".to_string(),
         port: 8080,
+        alias: None,
         reasoning_format: server::ReasoningFormat::Auto,
     };
 
@@ -354,6 +357,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--no-preload" => { cli.preload = false; i += 1; }
             "--host" => { cli.host = next(i)?; i += 2; }
             "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
+            "--alias" | "-a" => { cli.alias = Some(next(i)?); i += 2; }
             "--reasoning-format" => {
                 let v = next(i)?;
                 cli.reasoning_format = match v.to_ascii_lowercase().as_str() {
@@ -447,7 +451,7 @@ fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: Spe
     Ok(server::ServerConfig {
         host: cli.host.clone(),
         port: cli.port,
-        model_id: derive_model_id(&cli.model),
+        model_id: cli.alias.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| derive_model_id(&cli.model)),
         model_path: cli.model.clone(),
         default_max_tokens: cli.max_tokens,
         default_sampler: sampler_cfg,
