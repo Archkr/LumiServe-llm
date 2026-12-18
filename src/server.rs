@@ -1,4 +1,4 @@
-//! Zero-dependency OpenAI-compatible HTTP/1.1 + SSE inference server for FerrousLLM.
+//! Zero-dependency OpenAI-compatible HTTP/1.1 + SSE inference server for LumiServe-llm.
 //!
 //! Designed for local frontends like Lumiverse, SillyTavern, OpenWebUI, and OpenAI SDKs:
 //! - `GET  /health`
@@ -1756,7 +1756,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
 
     eprintln!();
     eprintln!("=========================================================================");
-    eprintln!("  ferrous-llm OpenAI-Compatible API Server READY");
+    eprintln!("  lumiserve-llm OpenAI-Compatible API Server READY");
     eprintln!("=========================================================================");
     eprintln!("  Endpoint (Base URL) : http://{addr}/v1");
     eprintln!("  Model ID            : {} (arch: {arch})", cfg.model_id);
@@ -1816,7 +1816,7 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
             }
             ("GET", "/v1/models") | ("GET", "/models") => {
                 let resp = format!(
-                    "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"ferrous-llm\",\"max_model_len\":{},\"meta\":{{\"n_ctx_train\":{}}}}}]}}",
+                    "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"lumiserve-llm\",\"max_model_len\":{},\"meta\":{{\"n_ctx_train\":{}}}}}]}}",
                     json_quote(&cfg.model_id),
                     created,
                     n_ctx,

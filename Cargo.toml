@@ -1,10 +1,10 @@
 [package]
-name = "ferrous-llm"
+name = "lumiserve-llm"
 version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/rohitrppatil9188/ferrous-llm"
-description = "From-scratch pure Rust (0 crates) + custom CUDA PTX + AVX-512/AVX2 LLM & sparse MoE inference engine for low-VRAM GPUs"
+repository = "https://github.com/Archkr/LumiServe-llm"
+description = "Pure Rust (0 crates) + custom CUDA PTX sparse MoE inference engine and OpenAI-compatible SSE server for low-VRAM GPUs (Windows and Linux)"
 
 [dependencies]
 # Zero ML framework dependencies, zero external crates!

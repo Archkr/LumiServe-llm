@@ -87,15 +87,15 @@ impl StreamPrinter {
 
 fn print_usage() {
     eprintln!(
-        r#"ferrous-llm — From-scratch Rust + sm_86 CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
+        r#"lumiserve-llm - Pure Rust + CUDA PTX + AVX2/AVX-512 Sparse MoE Inference Engine & OpenAI Server
 
 USAGE:
-  ferrous-llm serve   --model <file.gguf> [OPTIONS]   # OpenAI-compatible HTTP/SSE server (Lumiverse / SillyTavern)
-  ferrous-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
-  ferrous-llm run     --model <file.gguf> [OPTIONS]
-  ferrous-llm bench   --model <file.gguf> [OPTIONS]
-  ferrous-llm profile --model <file.gguf> [OPTIONS]
-  ferrous-llm info    --model <file.gguf>
+  lumiserve-llm serve   --model <file.gguf> [OPTIONS]   # OpenAI-compatible HTTP/SSE server (Lumiverse / SillyTavern)
+  lumiserve-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat
+  lumiserve-llm run     --model <file.gguf> [OPTIONS]
+  lumiserve-llm bench   --model <file.gguf> [OPTIONS]
+  lumiserve-llm profile --model <file.gguf> [OPTIONS]
+  lumiserve-llm info    --model <file.gguf>
 
 OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
@@ -262,7 +262,7 @@ fn derive_model_id(model_path: &str) -> String {
     let stem = std::path::Path::new(model_path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("ferrous-model");
+        .unwrap_or("lumiserve-model");
     // Strip split suffix like "-00001-of-00002" for cleaner UI display
     if let Some(pos) = stem.rfind("-of-") {
         let prefix = &stem[..pos];
@@ -434,7 +434,7 @@ fn run_main() -> Result<(), String> {
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
-                eprintln!("\n=== ferrous-llm Qwen4 Interactive Chat (live streaming) ===");
+                eprintln!("\n=== lumiserve-llm Qwen4 Interactive Chat (live streaming) ===");
                 eprintln!("Commands: /think (toggle reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
                 loop {
                     print!("You> ");
@@ -582,7 +582,7 @@ fn run_main() -> Result<(), String> {
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
-                eprintln!("\n=== ferrous-llm NemoChonk Interactive Chat (live streaming) ===");
+                eprintln!("\n=== lumiserve-llm NemoChonk Interactive Chat (live streaming) ===");
                 eprintln!("Commands: /think (toggle high/low reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
                 loop {
                     print!("You> ");
@@ -707,7 +707,7 @@ fn run_main() -> Result<(), String> {
             let mut think_opt = cli.think;
             let stdin = io::stdin();
 
-            eprintln!("\n=== ferrous-llm Interactive Chat (live token streaming) ===");
+            eprintln!("\n=== lumiserve-llm Interactive Chat (live token streaming) ===");
             eprintln!("Commands: /clear (reset) | /think (toggle thinking) | /stats (full breakdown) | /exit (quit)\n");
 
             loop {

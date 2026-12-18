@@ -316,7 +316,8 @@ fn build_kernels(manifest_dir: &Path, kernels_dir: &Path, out_dir: &Path, cuda_a
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let prefer_nvrtc = env::var("FERROUS_USE_NVRTC")
+    let prefer_nvrtc = env::var("LUMISERVE_USE_NVRTC")
+        .or_else(|_| env::var("FERROUS_USE_NVRTC"))
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
@@ -424,7 +425,8 @@ fn build_kernels(manifest_dir: &Path, kernels_dir: &Path, out_dir: &Path, cuda_a
     .unwrap_or(old_path);
 
     let arch_flag = format!("-arch={cuda_arch}");
-    let host_compiler = env::var("FERROUS_CUDA_HOST_COMPILER")
+    let host_compiler = env::var("LUMISERVE_CUDA_HOST_COMPILER")
+        .or_else(|_| env::var("FERROUS_CUDA_HOST_COMPILER"))
         .ok()
         .filter(|s| !s.trim().is_empty());
 
@@ -483,12 +485,17 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=LUMISERVE_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=LUMISERVE_CUDA_HOST_COMPILER");
+    println!("cargo:rerun-if-env-changed=LUMISERVE_USE_NVRTC");
     println!("cargo:rerun-if-env-changed=FERROUS_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=FERROUS_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=FERROUS_USE_NVRTC");
 
     // Target sm_75 PTX by default so the single binary runs across GTX 16xx, RTX 20xx, 30xx, 40xx & 50xx!
-    let cuda_arch = env::var("FERROUS_CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_string());
+    let cuda_arch = env::var("LUMISERVE_CUDA_ARCH")
+        .or_else(|_| env::var("FERROUS_CUDA_ARCH"))
+        .unwrap_or_else(|_| "sm_75".to_string());
 
     build_kernels(&manifest_dir, &kernels_dir, &out_dir, &cuda_arch);
 }

@@ -258,7 +258,7 @@ impl RunStats {
         let peak_ram_mb = peak_ram.max(self.peak_ram_bytes) as f64 / (1024.0 * 1024.0);
         let peak_vram_mb = self.peak_vram_bytes as f64 / (1024.0 * 1024.0);
 
-        eprintln!("\n==================== FERROUS-LLM TELEMETRY ====================");
+        eprintln!("\n=================== LUMISERVE-LLM TELEMETRY ===================");
         eprintln!(
             "Prompt Eval : {:4} tok in {:7.2} ms  => {:7.2} T/s (TTFT: {:.2} ms)",
             self.prompt_tokens,

@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "ferrous-llm"
+name = "lumiserve-llm"
 version = "0.3.0"
